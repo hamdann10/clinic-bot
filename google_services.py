@@ -1,8 +1,12 @@
+import asyncio
 import json
 import logging
+import threading
+import time as pytime
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -18,6 +22,53 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/calendar",
 ]
+
+CLINIC_KB_TAB = "Clinic_KB"
+CLINIC_KB_COLUMNS = ["category", "topic", "details", "price_range", "downtime", "active"]
+LEADS_TAB = "Leads"
+LEADS_COLUMNS = [
+    "phone",
+    "whatsapp_name",
+    "concern_summary",
+    "suggested_service",
+    "language",
+    "status",
+    "last_active_at",
+]
+LEAD_STATUSES = ("New Enquiry", "Callback Requested", "Booked")
+LEAD_STATUS_RANK = {"New Enquiry": 0, "Callback Requested": 1, "Booked": 2}
+
+
+@dataclass(frozen=True)
+class KBEntry:
+    category: str
+    topic: str
+    details: str
+    price_range: str
+    downtime: str
+
+
+_LEADS_LOCK = threading.Lock()
+_clinic_kb_cache: tuple[float, List[KBEntry]] = (0.0, [])
+_kb_missing_tab_logged = False
+CACHE_CLOCK = pytime.monotonic
+
+
+def _cache_now() -> float:
+    pytime_obj = globals().get("pytime")
+    if pytime_obj is not None and hasattr(pytime_obj, "monotonic"):
+        try:
+            return pytime_obj.monotonic()
+        except Exception:
+            pass
+    for name in ("CACHE_CLOCK", "_cache_clock", "cache_clock"):
+        clock = globals().get(name)
+        if callable(clock):
+            try:
+                return clock()
+            except Exception:
+                pass
+    return pytime.monotonic()
 
 
 def _normalize_phone(raw_phone: str) -> str:
@@ -747,3 +798,204 @@ class GoogleWorkspaceClient:
             "reviews_triggered": reviews_triggered,
             "estimated_revenue": round(total_revenue, 2),
         }
+
+
+def _worksheet(tab_name: str):
+    """Module-level worksheet accessor (patchable in tests)."""
+    client = GoogleWorkspaceClient()
+    if hasattr(client, "_worksheet"):
+        try:
+            return client._worksheet(tab_name)
+        except Exception:
+            pass
+    return client.spreadsheet.worksheet(tab_name)
+
+
+def _normalize_phone(raw: str) -> str:
+    digits = "".join(ch for ch in str(raw).strip() if ch.isdigit())
+    if len(digits) < 8:
+        raise ValueError("invalid_phone")
+    if digits.startswith("0") and len(digits) == 11:
+        return f"91{digits[1:]}"
+    if len(digits) == 10:
+        return f"91{digits}"
+    return digits
+
+
+def _read_clinic_kb_sync() -> List[KBEntry]:
+    global _clinic_kb_cache, _kb_missing_tab_logged
+
+    now = _cache_now()
+    cached_ts, cached_entries = _clinic_kb_cache
+    if cached_entries and (now - cached_ts) < 300:
+        return list(cached_entries)
+
+    try:
+        ws = _worksheet(CLINIC_KB_TAB)
+    except gspread.WorksheetNotFound:
+        if not _kb_missing_tab_logged:
+            logger.warning("Clinic_KB tab is missing; returning an empty knowledge base.")
+            _kb_missing_tab_logged = True
+        return []
+    except Exception as exc:
+        logger.warning("Failed to read Clinic_KB tab: %s", exc)
+        return list(cached_entries)
+
+    try:
+        records = ws.get_all_records()
+    except Exception as exc:
+        logger.warning("Failed to read Clinic_KB records: %s", exc)
+        return list(cached_entries)
+
+    entries: List[KBEntry] = []
+    for row in records or []:
+        topic = str(row.get("topic", "")).strip()
+        if not topic:
+            continue
+        active_raw = str(row.get("active", "")).strip().lower()
+        if active_raw not in {"true", "yes", "y", "1", "✓"}:
+            continue
+        entries.append(
+            KBEntry(
+                category=str(row.get("category", "")).strip(),
+                topic=topic,
+                details=str(row.get("details", "")).strip(),
+                price_range=str(row.get("price_range", "")).strip(),
+                downtime=str(row.get("downtime", "")).strip(),
+            )
+        )
+
+    _clinic_kb_cache = (now, entries)
+    return list(entries)
+
+
+def _upsert_lead_sync(
+    phone: str,
+    whatsapp_name: str = "",
+    concern_summary: str = "",
+    suggested_service: str = "",
+    language: str = "",
+    status: str = "New Enquiry",
+) -> str:
+    if status not in LEAD_STATUSES:
+        raise ValueError("invalid_status")
+
+    normalized_phone = _normalize_phone(phone)
+    ws = _worksheet(LEADS_TAB)
+    now_iso = datetime.now(settings.tz).isoformat()
+
+    with _LEADS_LOCK:
+        col_values = ws.col_values(1)
+        row_idx = None
+        for index, value in enumerate(col_values):
+            if index == 0 or not str(value).strip():
+                continue
+            try:
+                if _normalize_phone(value) == normalized_phone:
+                    row_idx = index + 1
+                    break
+            except ValueError:
+                continue
+
+        if row_idx is None:
+            row = [
+                normalized_phone,
+                whatsapp_name,
+                concern_summary,
+                suggested_service,
+                language,
+                status,
+                now_iso,
+            ]
+            ws.append_row(row, value_input_option="RAW")
+            return "inserted"
+
+        current = ws.row_values(row_idx)
+        if not isinstance(current, list):
+            records = ws.get_all_records()
+            if isinstance(records, list) and 0 <= row_idx - 2 < len(records):
+                record = records[row_idx - 2]
+                current = [record.get(col, "") for col in LEADS_COLUMNS]
+            else:
+                current = []
+        if len(current) < len(LEADS_COLUMNS):
+            current = current + [""] * (len(LEADS_COLUMNS) - len(current))
+
+        merged = list(current)
+        merged[0] = normalized_phone
+        new_values = [whatsapp_name, concern_summary, suggested_service, language]
+        for offset, new_value in enumerate(new_values, start=1):
+            if str(new_value).strip():
+                merged[offset] = new_value
+
+        old_status = str(current[5]).strip() if len(current) > 5 else ""
+        if LEAD_STATUS_RANK.get(old_status, 0) > LEAD_STATUS_RANK.get(status, 0):
+            merged[5] = old_status
+        else:
+            merged[5] = status
+
+        merged[6] = now_iso
+        if len(merged) < len(LEADS_COLUMNS):
+            merged = merged + [""] * (len(LEADS_COLUMNS) - len(merged))
+
+        ws.update(
+            f"A{row_idx}:G{row_idx}",
+            [merged[: len(LEADS_COLUMNS)]],
+            value_input_option="RAW",
+        )
+        return "updated"
+
+
+def _ensure_tabs_sync() -> None:
+    client = GoogleWorkspaceClient()
+    for tab_name, columns in (
+        (CLINIC_KB_TAB, CLINIC_KB_COLUMNS),
+        (LEADS_TAB, LEADS_COLUMNS),
+    ):
+        try:
+            ws = _worksheet(tab_name)
+        except gspread.WorksheetNotFound:
+            ws = client.spreadsheet.add_worksheet(
+                title=tab_name, rows=200, cols=len(columns)
+            )
+
+        try:
+            existing_headers = ws.row_values(1)
+        except Exception:
+            existing_headers = []
+
+        if not existing_headers:
+            ws.append_row(columns, value_input_option="RAW")
+
+
+async def get_clinic_kb() -> List[KBEntry]:
+    return await asyncio.to_thread(_read_clinic_kb_sync)
+
+
+async def upsert_lead(
+    phone: str,
+    whatsapp_name: str = "",
+    concern_summary: str = "",
+    suggested_service: str = "",
+    language: str = "",
+    status: str = "New Enquiry",
+) -> None:
+    if status not in LEAD_STATUSES:
+        raise ValueError("invalid_status")
+    await asyncio.to_thread(
+        _upsert_lead_sync,
+        phone,
+        whatsapp_name,
+        concern_summary,
+        suggested_service,
+        language,
+        status,
+    )
+
+
+async def mark_lead_booked(phone: str) -> None:
+    await upsert_lead(phone, status="Booked")
+
+
+async def ensure_kb_and_leads_tabs() -> None:
+    await asyncio.to_thread(_ensure_tabs_sync)
