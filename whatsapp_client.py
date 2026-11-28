@@ -155,6 +155,46 @@ class WhatsAppClient:
         }
         return await self._post(payload)
 
+    async def send_ai_buttons(
+        self,
+        to: str,
+        body: str,
+        buttons: list[dict[str, str]],
+    ) -> None:
+        """Sends ONE AI answer with up to three quick-reply buttons."""
+        if not isinstance(buttons, list) or not 1 <= len(buttons) <= 3:
+            raise ValueError("invalid_buttons")
+        if not isinstance(body, str) or not 1 <= len(body) <= 1024:
+            raise ValueError("invalid_body")
+
+        action_buttons: list[dict[str, Any]] = []
+        for button in buttons:
+            button_id = str(button.get("id", ""))
+            title = str(button.get("title", ""))
+            if not 1 <= len(button_id) <= 256:
+                raise ValueError("invalid_button_id")
+            if not 1 <= len(title) <= 20:
+                raise ValueError("invalid_button_title")
+            action_buttons.append(
+                {
+                    "type": "reply",
+                    "reply": {"id": button_id, "title": title},
+                }
+            )
+
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": str(to).strip(),
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": body},
+                "action": {"buttons": action_buttons},
+            },
+        }
+        await self._post(payload)
+
     async def send_template(
         self,
         to_phone: str,
@@ -195,3 +235,12 @@ class WhatsAppClient:
             },
         }
         return await self._post(payload)
+
+
+async def send_ai_buttons(
+    to: str,
+    body: str,
+    buttons: list[dict[str, str]],
+) -> None:
+    """Module-level wrapper used by ai_enquiry (keeps the existing HTTP stack)."""
+    await WhatsAppClient().send_ai_buttons(to, body, buttons)

@@ -1,5 +1,8 @@
 from functools import lru_cache
+from typing import Literal
 from zoneinfo import ZoneInfo
+
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,6 +43,23 @@ class Settings(BaseSettings):
     USE_WHATSAPP_TEMPLATES: bool = False
     TEMPLATE_REMINDER_24H: str = "clinic_reminder_24h"
     TEMPLATE_FOLLOWUP_CHECKIN: str = "clinic_followup_checkin"
+
+    # Sprint 1: AI enquiry (Groq)
+    ai_enquiry_enabled: bool = True
+    groq_api_key: SecretStr = SecretStr("")
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_reasoning_effort: Literal["low", "medium", "high"] = "low"
+    groq_timeout_s: float = Field(8.0, ge=1.0, le=30.0)
+    groq_max_completion_tokens: int = Field(1024, ge=256, le=4096)
+    groq_strict_schema: bool = True
+    ai_max_calls_per_phone_per_hour: int = Field(20, ge=1, le=200)
+    reception_alert_phone: str = ""
+
+    @field_validator("reception_alert_phone")
+    @classmethod
+    def _clean_reception_alert_phone(cls, value: str) -> str:
+        digits = "".join(ch for ch in str(value).strip() if ch.isdigit())
+        return digits
 
     @property
     def tz(self) -> ZoneInfo:

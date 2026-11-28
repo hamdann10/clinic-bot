@@ -5,6 +5,10 @@ import time as pytime
 from datetime import datetime, date, time, timedelta
 from typing import Any, Optional
 
+import httpx
+
+import ai_enquiry
+import google_services
 from config import get_settings
 from google_services import GoogleWorkspaceClient
 from session_store import LocalSessionStore
@@ -13,7 +17,10 @@ from whatsapp_client import WhatsAppClient
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
-BUTTON_ID_PATTERN = re.compile(r"\(([a-z0-9_-]+)\)$", re.IGNORECASE)
+BUTTON_ID_PATTERN = re.compile(
+    r"(?:\(([a-z0-9_-]+)\)|^(express_book|ai_services|ai_human)$)",
+    re.IGNORECASE,
+)
 TIME_PATTERN = re.compile(r"\b(\d{1,2})(?::|\.)?(\d{2})?\s*(am|pm)?\b", re.IGNORECASE)
 
 EMERGENCY_KEYWORDS = (
@@ -250,12 +257,20 @@ class ClinicBookingEngine:
         # 3. Interactive Button & List Row ID Routing
         btn_match = BUTTON_ID_PATTERN.search(raw)
         if btn_match:
-            item_id = btn_match.group(1)
+            item_id = btn_match.group(1) or btn_match.group(2)
 
             if item_id == "express_book":
                 await self._handle_confirm_slot(
                     user_phone, effective_name, session, slot_idx=0
                 )
+                return
+
+            if item_id == "ai_services":
+                await self._send_service_list(user_phone, effective_name)
+                return
+
+            if item_id == "ai_human":
+                await ai_enquiry.handle_ai_human_button(user_phone, effective_name)
                 return
 
             if item_id == "day_other_times":
@@ -417,7 +432,21 @@ class ClinicBookingEngine:
             await self._handle_ask_cancel_confirmation(user_phone, effective_name)
             return
 
-        # 5. Default: Receptionist Day-First Greeting
+        # 5. Hybrid AI Enquiry Fallback
+        ai_enquiry._ACTIVE_ROUTER = self
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.groq_timeout_s, connect=3.0)
+        ) as client:
+            if await ai_enquiry.handle_free_text(
+                phone=user_phone,
+                whatsapp_name=effective_name,
+                text=raw,
+                message_id=message_id,
+                client=client,
+            ):
+                return
+
+        # 6. Default: Receptionist Day-First Greeting
         await self._send_day_first_greeting(user_phone, effective_name)
 
     # =========================================================================
@@ -812,6 +841,10 @@ class ClinicBookingEngine:
             self.sessions.reset_ai_history(user_phone)
         except Exception:
             logger.warning("Failed to reset AI history after booking", exc_info=True)
+        try:
+            ai_enquiry._spawn(google_services.mark_lead_booked(user_phone))
+        except Exception:
+            logger.warning("Failed to mark lead booked", exc_info=True)
         pretty_d = _format_pretty_date(chosen_slot["date"])
         new_bid = booking["booking_id"]
         header_label = "✅ Visit Rescheduled!" if old_booking else "✅ Appointment Confirmed!"
