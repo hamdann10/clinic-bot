@@ -9,8 +9,11 @@ from datetime import date, datetime, time, timedelta
 from typing import Any, List, Optional
 
 import gspread
+import requests
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from config import get_settings
 
@@ -37,6 +40,59 @@ LEADS_COLUMNS = [
 ]
 LEAD_STATUSES = ("New Enquiry", "Callback Requested", "Booked")
 LEAD_STATUS_RANK = {"New Enquiry": 0, "Callback Requested": 1, "Booked": 2}
+
+GSPREAD_RETRY_TOTAL = 3
+GSPREAD_RETRY_BACKOFF = 0.5
+GSPREAD_RETRY_STATUSES = (429, 500, 502, 503, 504)
+# POST is deliberately excluded so a retried write cannot duplicate Bookings/Waitlist rows.
+GSPREAD_RETRY_METHODS = ("GET", "PUT")
+
+
+def build_gspread_retry() -> Retry:
+    """Builds the retry policy for transient Google Sheets transport failures."""
+    return Retry(
+        total=GSPREAD_RETRY_TOTAL,
+        backoff_factor=GSPREAD_RETRY_BACKOFF,
+        status_forcelist=list(GSPREAD_RETRY_STATUSES),
+        allowed_methods=list(GSPREAD_RETRY_METHODS),
+        raise_on_status=False,
+        respect_retry_after_header=True,
+    )
+
+
+def _get_gspread_session(client: Any) -> Optional[requests.Session]:
+    """Returns the requests session behind a gspread client, if available."""
+    http_client = getattr(client, "http_client", None)
+    if http_client is not None:
+        session = getattr(http_client, "session", None)
+        if isinstance(session, requests.Session):
+            return session
+
+    session = getattr(client, "session", None)
+    if isinstance(session, requests.Session):
+        return session
+    return None
+
+
+def _mount_retry_adapter(client: Any) -> Optional[requests.Session]:
+    """Mounts one idempotent retry adapter on https:// and http://. Never raises."""
+    session = _get_gspread_session(client)
+    if session is None:
+        logger.warning("gspread_retry_not_mounted")
+        return None
+
+    https_adapter = session.get_adapter("https://example.com")
+    http_adapter = session.get_adapter("http://example.com")
+    if getattr(https_adapter, "_clinic_retry", False) and getattr(
+        http_adapter, "_clinic_retry", False
+    ):
+        return session
+
+    adapter = HTTPAdapter(max_retries=build_gspread_retry())
+    adapter._clinic_retry = True  # type: ignore[attr-defined]
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 @dataclass(frozen=True)
@@ -91,6 +147,7 @@ class GoogleWorkspaceClient:
         )
         creds = Credentials.from_service_account_file(creds_path, scopes=SCOPES)
         self.gc = gspread.authorize(creds)
+        _mount_retry_adapter(self.gc)
         self.calendar = build("calendar", "v3", credentials=creds, cache_discovery=False)
 
         sheet_id = getattr(settings, "GOOGLE_SPREADSHEET_ID", None) or getattr(

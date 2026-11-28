@@ -28,3 +28,28 @@
 | DEDUPE | `booking_engine.py:214` | Inline `last_message_id == message_id` check |
 | MASK_FN | `none` | No masking helper exists today |
 | DOCTOR_NUMBERS_SOURCE | `config.py:Settings.DOCTOR_PHONE` | Line 36; single doctor number |
+
+## Sprint 2
+
+| Key | Value (file:name or file:line) | Notes |
+|---|---|---|
+| GSPREAD_VERSION | `6.1.4` | Installed in `venv` |
+| URLLIB3_VERSION | `2.8.0` | ≥ 1.26, supports `allowed_methods` |
+| GSPREAD_CLIENT_FACTORY | `google_services.py:149` | `self.gc = gspread.authorize(creds)`; session is `client.http_client.session` (gspread 6.x) |
+| METRIC_PRODUCER | `google_services.py:GoogleWorkspaceClient.get_weekly_roi_metrics` | Emits `confirmed_bookings` |
+| METRIC_CONSUMERS | `scheduler.py:75` (`send_weekly_roi_digest`), `scheduler.py:19` (`_normalize_metrics`) | Canonical key `confirmed_bookings` |
+| SUMMARY_FN | `scheduler.py:ClinicReminderScheduler.send_weekly_roi_digest` | Builds the weekly ROI text |
+| ROI_FORMULA | `estimated_revenue` from `get_weekly_roi_metrics` = sum of booking `fee`/`price` (fallback average service fee) over confirmed bookings created in the last 7 days | Arithmetic, in words |
+| RUN_CYCLE_FN | `scheduler.py:ClinicReminderScheduler.run_cycle` | Line 100 |
+| RUN_CYCLE_KIND | `async` | Coroutine on `ClinicReminderScheduler` |
+| CYCLE_INTERVAL | `settings.SCHEDULER_INTERVAL_SECONDS` = 300 s (5 min) | `config.py:42` |
+| ASYNC_BRIDGE | `asyncio.to_thread(...)` for sync Google calls; direct `await` for async WhatsApp sends | Existing pattern in `run_cycle` |
+| AI_ALERT_FN | `ai_enquiry._alert_reception` | Exists |
+| AI_SPAWN_FN | `ai_enquiry._spawn` | Exists |
+| BUTTON_DISPATCH_FN | `booking_engine.py:250-378` | Inline button/list id dispatch inside router |
+| BUTTON_ID_PATTERN | `booking_engine.py:20` | `(?:(\(([a-z0-9_-]+)\)|^(express_book|ai_services|ai_human)$))` |
+| BOOKING_DONE_ANCHOR | `booking_engine.py:818` | `create_booking_record` call in `_handle_confirm_slot` |
+| WA_SEND_TEXT | `whatsapp_client.py:WhatsAppClient.send_text` | Line 43 |
+| SESSION_INIT_FN | `session_store.py:LocalSessionStore._init_db` | Line 30 |
+| SESSION_CONN | `session_store.py:LocalSessionStore._connect` | Line 23 |
+| MASK_FN | `none` | No masking helper exists today |

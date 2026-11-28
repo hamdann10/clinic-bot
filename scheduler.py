@@ -16,6 +16,34 @@ settings = get_settings()
 ROI_STATE_FILE = Path(__file__).parent / ".last_roi_digest_date"
 
 
+def _normalize_metrics(raw: Any) -> dict[str, Any]:
+    """Returns a copy with the canonical ``confirmed_bookings`` metric key.
+
+    Accepts either the current ``confirmed_bookings`` key or the legacy
+    ``total_confirmed`` key, so old and new metric producers both work.
+    """
+    result: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+
+    if "confirmed_bookings" in result:
+        raw_value = result.get("confirmed_bookings")
+    elif "total_confirmed" in result:
+        raw_value = result.get("total_confirmed")
+    else:
+        raw_value = 0
+
+    try:
+        if isinstance(raw_value, bool):
+            raise TypeError
+        confirmed = int(raw_value)
+    except (TypeError, ValueError):
+        logger.warning("Non-numeric confirmed bookings metric: %r", raw_value)
+        confirmed = 0
+
+    result["confirmed_bookings"] = confirmed
+    result.pop("total_confirmed", None)
+    return result
+
+
 class ClinicReminderScheduler:
     def __init__(
         self,
@@ -35,6 +63,7 @@ class ClinicReminderScheduler:
             return {"status": "skipped", "reason": "DOCTOR_PHONE_missing"}
 
         gws_stats = await asyncio.to_thread(self.gws.get_weekly_roi_metrics, 7)
+        gws_stats = _normalize_metrics(gws_stats)
         call_stats = self.sessions.get_weekly_missed_call_stats(7)
 
         now_ist = datetime.now(settings.tz)
@@ -43,7 +72,7 @@ class ClinicReminderScheduler:
         digest_text = (
             f"📊 *Weekly Clinic ROI Digest*\n"
             f"_{settings.CLINIC_NAME} • Week ending {week_label}_\n\n"
-            f"📅 *Appointments Booked:* {gws_stats['total_confirmed']}\n"
+            f"📅 *Appointments Booked:* {gws_stats['confirmed_bookings']}\n"
             f"⚡ *Cancelled Chairs Refilled:* {gws_stats['waitlist_recovered_count']}\n"
             f"📞 *Missed Calls Deflected:* {call_stats['unique_callers']} callers ({call_stats['total_calls']} calls)\n"
             f"🩺 *Follow-Ups Sent:* {gws_stats['followups_sent']}\n"

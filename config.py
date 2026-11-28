@@ -55,11 +55,24 @@ class Settings(BaseSettings):
     ai_max_calls_per_phone_per_hour: int = Field(20, ge=1, le=200)
     reception_alert_phone: str = ""
 
+    # Sprint 2: abandoned-enquiry nudge
+    nudge_enabled: bool = True
+    nudge_delay_minutes: int = Field(15, ge=1, le=1379)
+    consultation_fee_label: str = ""
+
     @field_validator("reception_alert_phone")
     @classmethod
     def _clean_reception_alert_phone(cls, value: str) -> str:
         digits = "".join(ch for ch in str(value).strip() if ch.isdigit())
         return digits
+
+    @field_validator("consultation_fee_label")
+    @classmethod
+    def _clean_consultation_fee_label(cls, value: str) -> str:
+        value = str(value).strip()
+        if len(value) > 24:
+            raise ValueError("consultation_fee_label_too_long")
+        return value
 
     @property
     def tz(self) -> ZoneInfo:
