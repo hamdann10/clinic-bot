@@ -2,7 +2,7 @@
 
 ## Stack & Environment
 
-- Native Windows 11, Python 3.9+ (`.venv\Scripts\activate`), FastAPI 0.115 + Uvicorn, Pydantic v2, `httpx`, `gspread`, SQLite (`clinic_sessions.db`).
+- Native Windows 11, Python 3.9+ (`venv\Scripts\activate`), FastAPI 0.115 + Uvicorn, Pydantic v2, `httpx`, `gspread`, SQLite (`clinic_sessions.db`).
 - Run locally: `python main.py` or `uvicorn main:app --reload`.
 - Run tests: `pytest -q`.
 
