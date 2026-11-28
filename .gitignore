@@ -24,3 +24,7 @@ clinic-automation-*.json
 *.db
 *.sqlite3
 .last_roi_digest_date
+
+*.db
+*.db-wal
+*.db-shm
