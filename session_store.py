@@ -9,6 +9,9 @@ from config import get_settings
 settings = get_settings()
 DB_PATH = Path(__file__).parent / "clinic_sessions.db"
 
+AI_HISTORY_MAX_MESSAGES = 6
+AI_HISTORY_MAX_CONTENT_CHARS = 500
+
 
 class LocalSessionStore:
     """Fast local SQLite store for patient conversation state and message deduplication."""
@@ -20,6 +23,8 @@ class LocalSessionStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def _init_db(self) -> None:
@@ -57,6 +62,23 @@ class LocalSessionStore:
                     last_alert_at TEXT NOT NULL,
                     total_calls INTEGER NOT NULL DEFAULT 1
                 )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_history (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    phone      TEXT    NOT NULL,
+                    role       TEXT    NOT NULL CHECK (role IN ('user','assistant')),
+                    content    TEXT    NOT NULL,
+                    created_at TEXT    NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_ai_history_phone_id
+                ON ai_history (phone, id)
                 """
             )
             conn.commit()
@@ -201,6 +223,68 @@ class LocalSessionStore:
             last_message_id=last_message_id,
         )
 
+    def append_ai_turn(self, phone: str, role: str, content: str) -> None:
+        if role not in {"user", "assistant"}:
+            raise ValueError("invalid_role")
+
+        clean_phone = str(phone).strip()
+        clean_content = str(content).strip()[:AI_HISTORY_MAX_CONTENT_CHARS]
+        if not clean_content:
+            return
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_history (phone, role, content, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (clean_phone, role, clean_content, self._now_iso()),
+            )
+            conn.execute(
+                """
+                DELETE FROM ai_history
+                WHERE phone = ? AND id NOT IN (
+                    SELECT id FROM ai_history
+                    WHERE phone = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                )
+                """,
+                (clean_phone, clean_phone, AI_HISTORY_MAX_MESSAGES),
+            )
+            conn.commit()
+
+    def get_ai_history(
+        self, phone: str, limit: int = AI_HISTORY_MAX_MESSAGES
+    ) -> list[dict[str, str]]:
+        clean_phone = str(phone).strip()
+        safe_limit = max(0, min(int(limit), AI_HISTORY_MAX_MESSAGES))
+        if safe_limit == 0:
+            return []
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT role, content FROM (
+                    SELECT id, role, content
+                    FROM ai_history
+                    WHERE phone = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                )
+                ORDER BY id ASC
+                """,
+                (clean_phone, safe_limit),
+            ).fetchall()
+
+        return [{"role": row["role"], "content": row["content"]} for row in rows]
+
+    def reset_ai_history(self, phone: str) -> None:
+        clean_phone = str(phone).strip()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM ai_history WHERE phone = ?", (clean_phone,))
+            conn.commit()
+
     def check_and_record_missed_call(
         self, caller_phone: str, cooldown_minutes: int = 60
     ) -> dict[str, Any]:
@@ -262,3 +346,31 @@ class LocalSessionStore:
         unique_callers = len(rows)
         total_calls = sum(int(r["total_calls"] or 1) for r in rows)
         return {"unique_callers": unique_callers, "total_calls": total_calls}
+
+
+_default_store: Optional[LocalSessionStore] = None
+_default_store_path: Optional[Path] = None
+
+
+def _get_default_store() -> LocalSessionStore:
+    global _default_store, _default_store_path
+
+    current_path = Path(DB_PATH)
+    if _default_store is None or _default_store_path != current_path:
+        _default_store = LocalSessionStore(current_path)
+        _default_store_path = current_path
+    return _default_store
+
+
+def append_ai_turn(phone: str, role: str, content: str) -> None:
+    _get_default_store().append_ai_turn(phone, role, content)
+
+
+def get_ai_history(
+    phone: str, limit: int = AI_HISTORY_MAX_MESSAGES
+) -> list[dict[str, str]]:
+    return _get_default_store().get_ai_history(phone, limit)
+
+
+def reset_ai_history(phone: str) -> None:
+    _get_default_store().reset_ai_history(phone)

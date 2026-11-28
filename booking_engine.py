@@ -808,6 +808,10 @@ class ClinicBookingEngine:
                 self.gws.mark_booking_cancelled(old_booking["_row_idx"])
 
         self.sessions.reset_session(user_phone)
+        try:
+            self.sessions.reset_ai_history(user_phone)
+        except Exception:
+            logger.warning("Failed to reset AI history after booking", exc_info=True)
         pretty_d = _format_pretty_date(chosen_slot["date"])
         new_bid = booking["booking_id"]
         header_label = "✅ Visit Rescheduled!" if old_booking else "✅ Appointment Confirmed!"
