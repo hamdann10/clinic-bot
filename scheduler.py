@@ -1,10 +1,14 @@
 import asyncio
 import logging
+import re
+import threading
+from dataclasses import dataclass
 from datetime import datetime , timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-
+import nudge
+import session_store
 from config import get_settings
 from google_services import GoogleWorkspaceClient
 from session_store import LocalSessionStore
@@ -14,6 +18,69 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 ROI_STATE_FILE = Path(__file__).parent / ".last_roi_digest_date"
+
+NUDGE_MAX_PER_CYCLE = 20
+NUDGE_SEND_GAP_S = 0.3
+_NUDGE_GUARD = threading.Lock()
+
+
+@dataclass
+class NudgeStats:
+    due: int = 0
+    sent: int = 0
+    failed: int = 0
+
+
+def _mask_phone(phone: str) -> str:
+    digits = re.sub(r"\D", "", str(phone))
+    return "******" + digits[-4:]
+
+
+async def run_nudge_pass(now: Optional[datetime] = None) -> NudgeStats:
+    """Sends at most one nudge per due enquiry, isolating per-lead failures."""
+    if not _NUDGE_GUARD.acquire(blocking=False):
+        return NudgeStats()
+
+    stats = NudgeStats()
+    try:
+        candidates = session_store.get_due_enquiry_nudges(
+            settings.nudge_delay_minutes,
+            now=now,
+            limit=NUDGE_MAX_PER_CYCLE,
+        )
+        stats.due = len(candidates)
+
+        for candidate in candidates:
+            try:
+                sent = await nudge.send_nudge(candidate)
+                if sent:
+                    session_store.mark_nudge_sent(candidate.phone)
+                    stats.sent += 1
+                else:
+                    logger.warning(
+                        "nudge_send_failed phone=%s",
+                        _mask_phone(candidate.phone),
+                    )
+                    stats.failed += 1
+            except Exception:
+                logger.warning(
+                    "nudge_candidate_failed phone=%s",
+                    _mask_phone(candidate.phone),
+                    exc_info=True,
+                )
+                stats.failed += 1
+
+            await asyncio.sleep(NUDGE_SEND_GAP_S)
+
+        logger.info(
+            "nudge_pass due=%d sent=%d failed=%d",
+            stats.due,
+            stats.sent,
+            stats.failed,
+        )
+        return stats
+    finally:
+        _NUDGE_GUARD.release()
 
 
 def _normalize_metrics(raw: Any) -> dict[str, Any]:
@@ -228,6 +295,13 @@ class ClinicReminderScheduler:
                 reminders_2h_sent,
                 followups_sent,
             )
+
+        if settings.nudge_enabled:
+            try:
+                await run_nudge_pass()
+            except Exception:
+                logger.exception("nudge_pass_failed")
+
         return {
             "reminders_sent": reminders_sent,
             "reminders_2h_sent": reminders_2h_sent,

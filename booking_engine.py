@@ -9,6 +9,8 @@ import httpx
 
 import ai_enquiry
 import google_services
+import nudge
+import session_store
 from config import get_settings
 from google_services import GoogleWorkspaceClient
 from session_store import LocalSessionStore
@@ -18,7 +20,7 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 BUTTON_ID_PATTERN = re.compile(
-    r"(?:\(([a-z0-9_-]+)\)|^(express_book|ai_services|ai_human)$)",
+    r"(?:\(([a-z0-9_-]+)\)|^(express_book|ai_services|ai_human|nudge_book|nudge_callback|nudge_later)$)",
     re.IGNORECASE,
 )
 TIME_PATTERN = re.compile(r"\b(\d{1,2})(?::|\.)?(\d{2})?\s*(am|pm)?\b", re.IGNORECASE)
@@ -258,6 +260,24 @@ class ClinicBookingEngine:
         btn_match = BUTTON_ID_PATTERN.search(raw)
         if btn_match:
             item_id = btn_match.group(1) or btn_match.group(2)
+
+            if item_id == "nudge_book":
+                try:
+                    session_store.suppress_nudge(user_phone)
+                except Exception:
+                    logger.warning("Failed to suppress nudge on nudge_book", exc_info=True)
+                await self._handle_confirm_slot(
+                    user_phone, effective_name, session, slot_idx=0
+                )
+                return
+
+            if item_id == "nudge_callback":
+                await nudge.handle_nudge_callback(user_phone, effective_name)
+                return
+
+            if item_id == "nudge_later":
+                await nudge.handle_nudge_later(user_phone)
+                return
 
             if item_id == "express_book":
                 await self._handle_confirm_slot(
@@ -845,6 +865,10 @@ class ClinicBookingEngine:
             ai_enquiry._spawn(google_services.mark_lead_booked(user_phone))
         except Exception:
             logger.warning("Failed to mark lead booked", exc_info=True)
+        try:
+            session_store.suppress_nudge(user_phone)
+        except Exception:
+            logger.warning("Failed to suppress nudge after booking", exc_info=True)
         pretty_d = _format_pretty_date(chosen_slot["date"])
         new_bid = booking["booking_id"]
         header_label = "✅ Visit Rescheduled!" if old_booking else "✅ Appointment Confirmed!"

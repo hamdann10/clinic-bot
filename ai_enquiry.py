@@ -450,6 +450,16 @@ async def handle_free_text(
         except Exception:
             logger.warning("Failed to schedule AI lead upsert", exc_info=True)
 
+        if (
+            reply.intent == "ready_to_book"
+            or reply.handoff_human
+            or reply.intent == "human_handoff"
+        ):
+            try:
+                session_store.suppress_nudge(phone)
+            except Exception:
+                logger.warning("nudge_hook_failed", exc_info=True)
+
         if is_handoff:
             try:
                 await _alert_reception(phone, whatsapp_name, reply.concern_summary)
@@ -469,6 +479,18 @@ async def handle_free_text(
         )
         session_store.append_ai_turn(phone, "user", clean_text)
         session_store.append_ai_turn(phone, "assistant", reply.reply_text)
+
+        if reply.intent == "enquiry" and not is_handoff:
+            try:
+                session_store.record_enquiry_activity(
+                    phone,
+                    whatsapp_name,
+                    reply.language,
+                    reply.concern_summary,
+                )
+            except Exception:
+                logger.warning("nudge_hook_failed", exc_info=True)
+
         return True
     except AIEnquiryError as exc:
         logger.warning("ai_enquiry_fallback reason=%s", type(exc).__name__)
@@ -489,6 +511,11 @@ async def handle_ai_human_button(phone: str, whatsapp_name: str) -> None:
         )
     except Exception:
         logger.warning("Failed to schedule AI human lead upsert", exc_info=True)
+
+    try:
+        session_store.suppress_nudge(phone)
+    except Exception:
+        logger.warning("nudge_hook_failed", exc_info=True)
 
     try:
         await _alert_reception(phone, whatsapp_name, "Tapped 'Talk to Reception'")
