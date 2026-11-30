@@ -1,8 +1,10 @@
 import json
+import re
 import sqlite3
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from config import get_settings
 
@@ -11,6 +13,20 @@ DB_PATH = Path(__file__).parent / "clinic_sessions.db"
 
 AI_HISTORY_MAX_MESSAGES = 6
 AI_HISTORY_MAX_CONTENT_CHARS = 500
+
+NUDGE_DEFAULT_DELAY_MINUTES = 15
+NUDGE_MAX_AGE_HOURS = 23
+NUDGE_EPOCH_SENTINEL = "1970-01-01T00:00:00"
+NUDGE_LANGUAGES = ("en", "ml", "manglish")
+
+
+@dataclass(frozen=True)
+class NudgeCandidate:
+    phone: str
+    whatsapp_name: str
+    language: str
+    concern_summary: str
+    last_enquiry_at: str
 
 
 class LocalSessionStore:
@@ -79,6 +95,25 @@ class LocalSessionStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_ai_history_phone_id
                 ON ai_history (phone, id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS enquiry_nudges (
+                    phone            TEXT PRIMARY KEY,
+                    whatsapp_name    TEXT NOT NULL DEFAULT '',
+                    language         TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en','ml','manglish')),
+                    concern_summary TEXT NOT NULL DEFAULT '',
+                    last_enquiry_at TEXT NOT NULL,
+                    nudge_sent_at   TEXT,
+                    suppressed      INTEGER NOT NULL DEFAULT 0 CHECK (suppressed IN (0,1))
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_enquiry_nudges_due
+                ON enquiry_nudges (suppressed, nudge_sent_at, last_enquiry_at)
                 """
             )
             conn.commit()
@@ -285,6 +320,136 @@ class LocalSessionStore:
             conn.execute("DELETE FROM ai_history WHERE phone = ?", (clean_phone,))
             conn.commit()
 
+    @staticmethod
+    def _nudge_clean_phone(phone: str) -> str:
+        digits = re.sub(r"\D", "", str(phone))
+        if not digits:
+            raise ValueError("invalid_phone")
+        return digits
+
+    @staticmethod
+    def _nudge_now_dt(now: Optional[datetime] = None) -> datetime:
+        value = now if now is not None else datetime.now(timezone.utc)
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+
+    @staticmethod
+    def _nudge_now_iso(now: Optional[datetime] = None) -> str:
+        return LocalSessionStore._nudge_now_dt(now).strftime("%Y-%m-%dT%H:%M:%S")
+
+    def record_enquiry_activity(
+        self,
+        phone: str,
+        whatsapp_name: str,
+        language: str,
+        concern_summary: str,
+        *,
+        now: Optional[datetime] = None,
+    ) -> None:
+        clean_phone = self._nudge_clean_phone(phone)
+        if language not in NUDGE_LANGUAGES:
+            raise ValueError("invalid_language")
+        clean_name = str(whatsapp_name or "")[:80]
+        clean_concern = str(concern_summary or "")[:120]
+        now_iso = self._nudge_now_iso(now)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO enquiry_nudges (
+                    phone, whatsapp_name, language, concern_summary,
+                    last_enquiry_at, nudge_sent_at, suppressed
+                ) VALUES (?, ?, ?, ?, ?, NULL, 0)
+                ON CONFLICT(phone) DO UPDATE SET
+                    whatsapp_name   = CASE WHEN excluded.whatsapp_name   <> '' THEN excluded.whatsapp_name   ELSE enquiry_nudges.whatsapp_name   END,
+                    language        = excluded.language,
+                    concern_summary = CASE WHEN excluded.concern_summary <> '' THEN excluded.concern_summary ELSE enquiry_nudges.concern_summary END,
+                    last_enquiry_at = excluded.last_enquiry_at,
+                    nudge_sent_at   = NULL
+                """,
+                (clean_phone, clean_name, language, clean_concern, now_iso),
+            )
+            conn.commit()
+
+    def suppress_nudge(self, phone: str) -> None:
+        clean_phone = self._nudge_clean_phone(phone)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO enquiry_nudges (
+                    phone, whatsapp_name, language, concern_summary,
+                    last_enquiry_at, nudge_sent_at, suppressed
+                ) VALUES (?, '', 'en', '', ?, NULL, 1)
+                ON CONFLICT(phone) DO UPDATE SET suppressed = 1
+                """,
+                (clean_phone, NUDGE_EPOCH_SENTINEL),
+            )
+            conn.commit()
+
+    def get_due_enquiry_nudges(
+        self,
+        delay_minutes: int = 15,
+        max_age_hours: int = 23,
+        *,
+        now: Optional[datetime] = None,
+        limit: int = 50,
+    ) -> List[NudgeCandidate]:
+        if delay_minutes < 1 or max_age_hours < 1:
+            raise ValueError("invalid_window")
+        now_dt = self._nudge_now_dt(now)
+        cutoff_due = (now_dt - timedelta(minutes=delay_minutes)).strftime("%Y-%m-%dT%H:%M:%S")
+        cutoff_age = (now_dt - timedelta(hours=max_age_hours)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT phone, whatsapp_name, language, concern_summary, last_enquiry_at
+                FROM enquiry_nudges
+                WHERE suppressed = 0 AND nudge_sent_at IS NULL AND last_enquiry_at <= ? AND last_enquiry_at > ?
+                ORDER BY last_enquiry_at ASC
+                LIMIT ?
+                """,
+                (cutoff_due, cutoff_age, limit),
+            ).fetchall()
+
+        return [
+            NudgeCandidate(
+                phone=row["phone"],
+                whatsapp_name=row["whatsapp_name"] or "",
+                language=row["language"] or "en",
+                concern_summary=row["concern_summary"] or "",
+                last_enquiry_at=row["last_enquiry_at"],
+            )
+            for row in rows
+        ]
+
+    def mark_nudge_sent(self, phone: str, *, now: Optional[datetime] = None) -> bool:
+        clean_phone = self._nudge_clean_phone(phone)
+        now_iso = self._nudge_now_iso(now)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE enquiry_nudges
+                SET nudge_sent_at = ?
+                WHERE phone = ? AND nudge_sent_at IS NULL AND suppressed = 0
+                """,
+                (now_iso, clean_phone),
+            )
+            conn.commit()
+        return cursor.rowcount == 1
+
+    def get_enquiry_language(self, phone: str) -> str:
+        clean_phone = self._nudge_clean_phone(phone)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT language FROM enquiry_nudges WHERE phone = ?",
+                (clean_phone,),
+            ).fetchone()
+        if row is None:
+            return "en"
+        return str(row["language"] or "en")
+
     def check_and_record_missed_call(
         self, caller_phone: str, cooldown_minutes: int = 60
     ) -> dict[str, Any]:
@@ -374,3 +539,36 @@ def get_ai_history(
 
 def reset_ai_history(phone: str) -> None:
     _get_default_store().reset_ai_history(phone)
+
+
+def record_enquiry_activity(
+    phone: str,
+    whatsapp_name: str,
+    language: str,
+    concern_summary: str,
+    *,
+    now: Optional[datetime] = None,
+) -> None:
+    _get_default_store().record_enquiry_activity(phone, whatsapp_name, language, concern_summary, now=now)
+
+
+def suppress_nudge(phone: str) -> None:
+    _get_default_store().suppress_nudge(phone)
+
+
+def get_due_enquiry_nudges(
+    delay_minutes: int = 15,
+    max_age_hours: int = 23,
+    *,
+    now: Optional[datetime] = None,
+    limit: int = 50,
+) -> List[NudgeCandidate]:
+    return _get_default_store().get_due_enquiry_nudges(delay_minutes, max_age_hours, now=now, limit=limit)
+
+
+def mark_nudge_sent(phone: str, *, now: Optional[datetime] = None) -> bool:
+    return _get_default_store().mark_nudge_sent(phone, now=now)
+
+
+def get_enquiry_language(phone: str) -> str:
+    return _get_default_store().get_enquiry_language(phone)
