@@ -64,8 +64,19 @@ _SEEN_IDS: "OrderedDict[str, None]" = OrderedDict()
 _SEEN_IDS_MAX = 1000
 _RATE_BUCKETS: Dict[str, Deque[float]] = {}
 _RATE_WINDOW_S = 3600.0
+_WINDOW_BUCKETS: Dict[str, Deque[float]] = {}
+_WINDOW_BUCKETS_MAX_PHONES = 5000
 _BACKGROUND_TASKS: Set[asyncio.Task[Any]] = set()
 _ACTIVE_ROUTER: Any = None
+
+AI_FALLBACK_TEXT = (
+    "Thanks for your message — you've reached us several times in a short span. "
+    "Our team will follow up shortly. You can also book now or request a callback."
+)
+AI_FALLBACK_BUTTONS: List[Dict[str, str]] = [
+    {"id": BTN_BOOK, "title": BUTTON_TITLES[BTN_BOOK]},
+    {"id": BTN_HUMAN, "title": "Request Callback"},
+]
 
 
 class AIEnquiryError(Exception):
@@ -290,6 +301,25 @@ def _api_key() -> str:
     return str(key).strip()
 
 
+def _window_limited(phone: str) -> bool:
+    """Sliding-window per-phone limiter (AI_RATE_LIMIT_MAX per window)."""
+    max_calls = max(1, int(settings.AI_RATE_LIMIT_MAX))
+    window_s = max(1.0, float(settings.AI_RATE_LIMIT_WINDOW_SECONDS))
+    now = time.monotonic()
+
+    if len(_WINDOW_BUCKETS) > _WINDOW_BUCKETS_MAX_PHONES:
+        for key in [key for key, bucket in _WINDOW_BUCKETS.items() if not bucket]:
+            _WINDOW_BUCKETS.pop(key, None)
+
+    bucket = _WINDOW_BUCKETS.setdefault(str(phone), deque())
+    while bucket and (now - bucket[0]) >= window_s:
+        bucket.popleft()
+    if len(bucket) >= max_calls:
+        return True
+    bucket.append(now)
+    return False
+
+
 def _rate_limited(phone: str) -> bool:
     now = time.monotonic()
     bucket = _RATE_BUCKETS.setdefault(str(phone), deque())
@@ -414,6 +444,15 @@ async def handle_free_text(
         if not clean_text:
             return False
 
+        if _window_limited(phone):
+            logger.warning(
+                "ai_enquiry_fallback reason=window_rate_limited phone=%s", _mask(phone)
+            )
+            await whatsapp_client.send_ai_buttons(
+                phone, AI_FALLBACK_TEXT, AI_FALLBACK_BUTTONS
+            )
+            return True
+
         if _rate_limited(phone):
             logger.warning("ai_enquiry_fallback reason=rate_limited phone=%s", _mask(phone))
             return False
@@ -533,5 +572,6 @@ def _reset_state_for_tests() -> None:
 
     _SEEN_IDS.clear()
     _RATE_BUCKETS.clear()
+    _WINDOW_BUCKETS.clear()
     _BACKGROUND_TASKS.clear()
     _ACTIVE_ROUTER = None

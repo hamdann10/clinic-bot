@@ -1,4 +1,7 @@
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
@@ -30,11 +33,50 @@ async def lifespan(app: FastAPI):
     task.cancel()
 
 
+def _docs_urls(env: str) -> dict[str, Any]:
+    """Disables schema/documentation routes when running in production."""
+    if str(env).strip().lower() == "production":
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {}
+
+
 app = FastAPI(
     title="WhatsApp Clinic Booking & Revenue Recovery Engine",
     version="1.1.0",
     lifespan=lifespan,
+    **_docs_urls(settings.ENV),
 )
+
+
+def _verify_meta_signature(raw_body: bytes, header_value: str, app_secret: str) -> bool:
+    """Validates Meta's X-Hub-Signature-256 header against the raw request body."""
+    if not app_secret:
+        return True
+
+    header_value = (header_value or "").strip()
+    if not header_value.startswith("sha256="):
+        return False
+
+    provided = header_value.split("=", 1)[1].strip().lower()
+    expected = hmac.new(app_secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    try:
+        return hmac.compare_digest(expected, provided)
+    except TypeError:
+        return False
+
+
+async def _is_duplicate_message(message_id: str) -> bool:
+    """Returns True when Meta is retrying a webhook we already processed."""
+    if not message_id:
+        return False
+    try:
+        result = await asyncio.to_thread(
+            engine.sessions.is_duplicate_message, message_id
+        )
+    except Exception:
+        logger.warning("wamid_dedupe_check_failed", exc_info=True)
+        return False
+    return result is True
 
 
 @app.get("/health")
@@ -129,13 +171,25 @@ async def receive_whatsapp_webhook(
     background_tasks: BackgroundTasks,
 ) -> dict[str, str]:
     """Receives incoming WhatsApp events and dispatches them asynchronously."""
+    raw_body = await request.body()
+    if not _verify_meta_signature(
+        raw_body,
+        request.headers.get("X-Hub-Signature-256", ""),
+        settings.META_APP_SECRET,
+    ):
+        logger.warning("webhook_signature_rejected")
+        raise HTTPException(status_code=403, detail="Invalid signature")
+
     try:
-        payload = await request.json()
+        payload = json.loads(raw_body)
     except Exception:
         return {"status": "ignored_invalid_json"}
 
     messages = _extract_messages(payload)
     for item in messages:
+        if await _is_duplicate_message(item["message_id"]):
+            logger.info("duplicate_webhook_suppressed")
+            continue
         background_tasks.add_task(
             engine.process_incoming_message,
             user_phone=item["user_phone"],

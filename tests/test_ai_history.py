@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
+import ai_enquiry
+import google_services
 import session_store
 from session_store import LocalSessionStore
 
@@ -169,8 +173,9 @@ def test_module_level_history_api_uses_configured_db(tmp_session_db):
     assert session_store.get_ai_history(PHONE) == []
 
 
-async def test_booking_completion_clears_ai_history(engine):
+async def test_booking_completion_clears_ai_history(engine, monkeypatch):
     phone = PHONE
+    monkeypatch.setattr(google_services, "mark_lead_booked", AsyncMock())
     engine.sessions.append_ai_turn(phone, "user", "I want to book")
     engine.sessions.append_ai_turn(phone, "assistant", "Sure, choose a slot")
 
@@ -193,6 +198,7 @@ async def test_booking_completion_clears_ai_history(engine):
     engine.gws.create_booking_record.return_value = {"booking_id": "BK-TEST"}
 
     await engine._handle_confirm_slot(phone, "Test User", session, slot_idx=0)
+    await ai_enquiry.drain_background_tasks()
 
     assert engine.sessions.get_ai_history(phone) == []
     engine.wa.send_interactive_buttons.assert_awaited_once()

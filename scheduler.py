@@ -281,6 +281,14 @@ class ClinicReminderScheduler:
             except Exception as exc:
                 logger.exception("Failed sending follow-up %s: %s", fu.get("followup_id"), exc)
 
+        # 3B. Enforce the 30-day AI conversation retention window
+        try:
+            purged = await asyncio.to_thread(self.sessions.purge_old_ai_history, 30)
+            if isinstance(purged, int) and purged > 0:
+                logger.info("ai_history_purged rows=%d", purged)
+        except Exception:
+            logger.warning("ai_history_purge_failed", exc_info=True)
+
         # 4. Sunday 8:00 PM IST Automated ROI Digest
         if self._should_run_sunday_digest():
             try:

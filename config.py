@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     nudge_delay_minutes: int = Field(15, ge=1, le=1379)
     consultation_fee_label: str = ""
 
+    # Production hardening
+    META_APP_SECRET: str = ""
+    ENV: str = "development"
+    AI_RATE_LIMIT_MAX: int = Field(10, ge=1, le=1000)
+    AI_RATE_LIMIT_WINDOW_SECONDS: int = Field(300, ge=1, le=86_400)
+    SHEETS_CACHE_TTL_SECONDS: int = Field(300, ge=0, le=86_400)
+
     @field_validator("reception_alert_phone")
     @classmethod
     def _clean_reception_alert_phone(cls, value: str) -> str:

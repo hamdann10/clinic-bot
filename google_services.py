@@ -108,6 +108,25 @@ _LEADS_LOCK = threading.Lock()
 _clinic_kb_cache: tuple[float, List[KBEntry]] = (0.0, [])
 _kb_missing_tab_logged = False
 CACHE_CLOCK = pytime.monotonic
+_TAB_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_TAB_CACHE_LOCK = threading.Lock()
+
+
+def _cache_ttl() -> float:
+    """Read-only tab cache lifetime in seconds."""
+    try:
+        ttl = float(getattr(settings, "SHEETS_CACHE_TTL_SECONDS", 300))
+    except (TypeError, ValueError):
+        ttl = 300.0
+    return max(0.0, ttl)
+
+
+def clear_cache() -> None:
+    """Drops every cached Sheets read so the next call re-fetches."""
+    global _clinic_kb_cache
+    _clinic_kb_cache = (0.0, [])
+    with _TAB_CACHE_LOCK:
+        _TAB_CACHE.clear()
 
 
 def _cache_now() -> float:
@@ -161,6 +180,20 @@ class GoogleWorkspaceClient:
     def _worksheet(self, tab_name: str) -> gspread.Worksheet:
         return self.spreadsheet.worksheet(tab_name)
 
+    def _cached_tab_records(self, tab_name: str) -> list[dict[str, Any]]:
+        """Reads all rows of a read-only config tab, caching for SHEETS_CACHE_TTL_SECONDS."""
+        cache_key = f"{tab_name}:records"
+        now = _cache_now()
+        with _TAB_CACHE_LOCK:
+            cached = _TAB_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _cache_ttl():
+            return cached[1]
+
+        records = self._worksheet(tab_name).get_all_records()
+        with _TAB_CACHE_LOCK:
+            _TAB_CACHE[cache_key] = (now, records)
+        return records
+
     def _ensure_column(self, ws: gspread.Worksheet, col_name: str) -> int:
         """Returns 1-based column index for `col_name`, appending it to row 1 if missing."""
         headers = ws.row_values(1)
@@ -182,8 +215,7 @@ class GoogleWorkspaceClient:
 
     def get_day_settings(self, target_date: date) -> Optional[dict[str, Any]]:
         """Reads working hours, break window, and slot duration for a weekday."""
-        ws = self._worksheet("Calendar_Settings")
-        records = ws.get_all_records()
+        records = self._cached_tab_records("Calendar_Settings")
         target_day = target_date.strftime("%A").strip().lower()
 
         for row in records:
@@ -204,8 +236,7 @@ class GoogleWorkspaceClient:
 
     def get_clinic_services(self) -> list[dict[str, Any]]:
         """Loads active services from the Services sheet."""
-        ws = self._worksheet("Services")
-        records = ws.get_all_records()
+        records = self._cached_tab_records("Services")
         services: list[dict[str, Any]] = []
 
         for idx, row in enumerate(records, start=1):
@@ -884,7 +915,7 @@ def _read_clinic_kb_sync() -> List[KBEntry]:
 
     now = _cache_now()
     cached_ts, cached_entries = _clinic_kb_cache
-    if cached_entries and (now - cached_ts) < 300:
+    if cached_entries and (now - cached_ts) < _cache_ttl():
         return list(cached_entries)
 
     try:

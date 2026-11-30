@@ -14,6 +14,10 @@ DB_PATH = Path(__file__).parent / "clinic_sessions.db"
 AI_HISTORY_MAX_MESSAGES = 6
 AI_HISTORY_MAX_CONTENT_CHARS = 500
 
+AI_HISTORY_RETENTION_DAYS = 30
+PROCESSED_MESSAGE_RETENTION_DAYS = 7
+PROCESSED_MESSAGE_MAX_ID_CHARS = 512
+
 NUDGE_DEFAULT_DELAY_MINUTES = 15
 NUDGE_MAX_AGE_HOURS = 23
 NUDGE_EPOCH_SENTINEL = "1970-01-01T00:00:00"
@@ -114,6 +118,20 @@ class LocalSessionStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_enquiry_nudges_due
                 ON enquiry_nudges (suppressed, nudge_sent_at, last_enquiry_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS processed_messages (
+                    wamid   TEXT PRIMARY KEY,
+                    seen_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_processed_messages_seen_at
+                ON processed_messages (seen_at)
                 """
             )
             conn.commit()
@@ -319,6 +337,53 @@ class LocalSessionStore:
         with self._connect() as conn:
             conn.execute("DELETE FROM ai_history WHERE phone = ?", (clean_phone,))
             conn.commit()
+
+    def purge_old_ai_history(self, days: int = AI_HISTORY_RETENTION_DAYS) -> int:
+        """Deletes AI conversation rows older than `days` and returns the row count.
+
+        `created_at` is written by `_now_iso()` in the clinic timezone, so the
+        ISO-string comparison is valid while `settings.tz` stays unchanged.
+        """
+        safe_days = int(days)
+        if safe_days < 1:
+            raise ValueError("invalid_days")
+
+        cutoff_iso = (
+            datetime.now(settings.tz) - timedelta(days=safe_days)
+        ).isoformat()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM ai_history WHERE created_at < ?", (cutoff_iso,)
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0)
+
+    def is_duplicate_message(self, wamid: Optional[str]) -> bool:
+        """Atomically records a WhatsApp message id.
+
+        Returns True when the id was already seen (Meta webhook retry).
+        Returns False for empty ids, which are never recorded.
+        """
+        clean_wamid = str(wamid or "").strip()[:PROCESSED_MESSAGE_MAX_ID_CHARS]
+        if not clean_wamid:
+            return False
+
+        now_dt = datetime.now(settings.tz)
+        cutoff_iso = (
+            now_dt - timedelta(days=PROCESSED_MESSAGE_RETENTION_DAYS)
+        ).isoformat()
+
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM processed_messages WHERE seen_at < ?", (cutoff_iso,)
+            )
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO processed_messages (wamid, seen_at) VALUES (?, ?)",
+                (clean_wamid, now_dt.isoformat()),
+            )
+            conn.commit()
+
+        return cursor.rowcount == 0
 
     @staticmethod
     def _nudge_clean_phone(phone: str) -> str:
@@ -539,6 +604,14 @@ def get_ai_history(
 
 def reset_ai_history(phone: str) -> None:
     _get_default_store().reset_ai_history(phone)
+
+
+def purge_old_ai_history(days: int = AI_HISTORY_RETENTION_DAYS) -> int:
+    return _get_default_store().purge_old_ai_history(days)
+
+
+def is_duplicate_message(wamid: Optional[str]) -> bool:
+    return _get_default_store().is_duplicate_message(wamid)
 
 
 def record_enquiry_activity(
