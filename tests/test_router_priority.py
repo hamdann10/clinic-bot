@@ -24,8 +24,10 @@ async def _send(engine, text: str, *, phone: str = "919876543210", mid: str = "w
 async def test_emergency_keyword_sends_alert(engine):
     await _send(engine, "I have severe bleeding")
 
-    engine.wa.send_text.assert_awaited_once()
-    assert "Urgent Medical Alert" in engine.wa.send_text.await_args.args[1]
+    engine.wa.send_ai_buttons.assert_awaited_once()
+    assert "Urgent Medical Alert" in engine.wa.send_ai_buttons.await_args.args[1]
+    buttons = engine.wa.send_ai_buttons.await_args.args[2]
+    assert buttons == [{"id": "ai_human", "title": "Request Callback"}]
 
 
 async def test_emergency_takes_priority_over_button_id(engine, monkeypatch):
@@ -34,8 +36,17 @@ async def test_emergency_takes_priority_over_button_id(engine, monkeypatch):
 
     await _send(engine, "emergency (express_book)")
 
-    engine.wa.send_text.assert_awaited_once()
+    engine.wa.send_ai_buttons.assert_awaited_once()
     button_handler.assert_not_awaited()
+
+
+async def test_emergency_button_send_failure_falls_back_to_text(engine):
+    engine.wa.send_ai_buttons.side_effect = RuntimeError("send failed")
+
+    await _send(engine, "severe swelling and chest pain")
+
+    engine.wa.send_text.assert_awaited_once()
+    assert "Urgent Medical Alert" in engine.wa.send_text.await_args.args[1]
 
 
 async def test_emergency_does_not_write_google_sheets(engine):

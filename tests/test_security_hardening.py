@@ -357,7 +357,7 @@ def test_window_limiter_slides_after_window(monkeypatch):
     assert ai_enquiry._window_limited(PHONE) is False
 
 
-async def test_legacy_hourly_limit_still_returns_false(monkeypatch):
+async def test_legacy_hourly_limit_sends_bubble_then_false(monkeypatch):
     reply = _reply()
     _patch_ai(monkeypatch, reply)
     _limit(monkeypatch, max_calls=10, window_s=300)
@@ -377,10 +377,18 @@ async def test_legacy_hourly_limit_still_returns_false(monkeypatch):
         message_id="wamid.hourly.2",
         client=None,
     )
+    third = await handle_free_text(
+        phone=PHONE,
+        whatsapp_name="Test User",
+        text="three",
+        message_id="wamid.hourly.3",
+        client=None,
+    )
     await ai_enquiry.drain_background_tasks()
 
     assert first is True
-    assert second is False
+    assert second is True
+    assert third is False
     assert ai_enquiry.call_groq.await_count == 1
 
 

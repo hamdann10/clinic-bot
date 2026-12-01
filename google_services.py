@@ -41,6 +41,12 @@ LEADS_COLUMNS = [
 LEAD_STATUSES = ("New Enquiry", "Callback Requested", "Booked")
 LEAD_STATUS_RANK = {"New Enquiry": 0, "Callback Requested": 1, "Booked": 2}
 
+BOOKINGS_TAB = "Bookings"
+BOOKING_CONFIRMED_COL = "reminder_confirmed_at"
+BOOKINGS_ID_COL = "booking_id"
+BOOKINGS_STATUS_COL = "status"
+ACTIVE_STATUSES = ("CONFIRMED",)
+
 GSPREAD_RETRY_TOTAL = 3
 GSPREAD_RETRY_BACKOFF = 0.5
 GSPREAD_RETRY_STATUSES = (429, 500, 502, 503, 504)
@@ -908,6 +914,72 @@ def _normalize_phone(raw: str) -> str:
     if len(digits) == 10:
         return f"91{digits}"
     return digits
+
+
+def _ensure_bookings_column_sync(ws: Any, header: str) -> int:
+    """Returns the 1-based index of `header`, appending it to row 1 if needed."""
+    headers = list(ws.row_values(1) or [])
+    if header in headers:
+        return headers.index(header) + 1
+
+    new_col_idx = len(headers) + 1
+    for idx, value in enumerate(headers, start=1):
+        if not str(value).strip():
+            new_col_idx = idx
+            break
+
+    col_count = getattr(ws, "col_count", None)
+    if isinstance(col_count, int) and new_col_idx > col_count:
+        ws.add_cols(1)
+    ws.update_cell(1, new_col_idx, header)
+    return new_col_idx
+
+
+def _mark_booking_visit_confirmed_sync(booking_id: str) -> str:
+    target = str(booking_id or "").strip().upper()
+    if not target:
+        return "not_found"
+
+    ws = _worksheet(BOOKINGS_TAB)
+    headers = list(ws.row_values(1) or [])
+    if BOOKINGS_ID_COL not in headers:
+        return "not_found"
+
+    row_idx = None
+    row_record: dict[str, Any] = {}
+    for idx, row in enumerate(ws.get_all_records() or [], start=2):
+        if str(row.get(BOOKINGS_ID_COL, "")).strip().upper() == target:
+            row_idx = idx
+            row_record = row
+            break
+
+    if row_idx is None:
+        return "not_found"
+
+    status = str(row_record.get(BOOKINGS_STATUS_COL, "")).strip().upper()
+    if status not in ACTIVE_STATUSES:
+        return "inactive"
+
+    col_idx = _ensure_bookings_column_sync(ws, BOOKING_CONFIRMED_COL)
+    existing = ""
+    try:
+        values = list(ws.row_values(row_idx) or [])
+        if len(values) >= col_idx:
+            existing = str(values[col_idx - 1]).strip()
+    except Exception:
+        cell = ws.cell(row_idx, col_idx)
+        existing = str(getattr(cell, "value", "") or "").strip()
+
+    if existing:
+        return "already_confirmed"
+
+    ws.update_cell(row_idx, col_idx, datetime.now(settings.tz).isoformat())
+    return "confirmed"
+
+
+async def mark_booking_visit_confirmed(booking_id: str) -> str:
+    """Records a reminder-confirmation timestamp without changing booking status."""
+    return await asyncio.to_thread(_mark_booking_visit_confirmed_sync, booking_id)
 
 
 def _read_clinic_kb_sync() -> List[KBEntry]:

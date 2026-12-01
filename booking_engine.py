@@ -11,6 +11,7 @@ import ai_enquiry
 import google_services
 import nudge
 import session_store
+import ux_copy
 from config import get_settings
 from google_services import GoogleWorkspaceClient
 from session_store import LocalSessionStore
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 BUTTON_ID_PATTERN = re.compile(
-    r"(?:\(([a-z0-9_-]+)\)|^(express_book|ai_services|ai_human|nudge_book|nudge_callback|nudge_later)$)",
+    r"(?:\(([a-z0-9_-]+)\)|^(express_book|ai_services|ai_human|nudge_book|nudge_callback|nudge_later|exp_other|exp_treatment|rem_confirm_[a-z0-9-]+|svc_[a-z0-9_-]+|date_[a-z0-9_-]+|slot_[a-z0-9_-]+|cancel_[a-z0-9_-]+)$)",
     re.IGNORECASE,
 )
 TIME_PATTERN = re.compile(r"\b(\d{1,2})(?::|\.)?(\d{2})?\s*(am|pm)?\b", re.IGNORECASE)
@@ -95,9 +96,33 @@ class ClinicBookingEngine:
         self._services_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._claim_lock = asyncio.Lock()
 
-    @property
-    def _helpline_footer(self) -> str:
-        return f"Need help? Call {settings.CLINIC_EMERGENCY_PHONE}"
+    def _boarding_pass_text(
+        self,
+        *,
+        intro: str,
+        pretty_date: str,
+        display_time: str,
+        service: str,
+        booking_id: str,
+    ) -> str:
+        """Builds the plain-text boarding-pass card (no buttons, no cancel prompts)."""
+        lines = [
+            intro,
+            "",
+            f"🗓️ *{pretty_date} at {display_time}*",
+            f"🩺 {service}",
+        ]
+        maps = ux_copy.maps_link()
+        if maps:
+            lines.append(f"📍 *Clinic Location:* {maps}")
+        lines.extend([""])
+        lines.extend(["Please arrive 10 minutes early.", f"_Ref: {booking_id}_"])
+        lines = [line for line in lines if "cancel" not in line.lower()]
+        helpline = ux_copy.helpline_footer()
+        if helpline:
+            lines.append(helpline)
+        lines.extend(["", ux_copy.FOOTER_LINE])
+        return "\n".join(lines)
 
     def _get_cached_day_settings(self, target_date: date) -> Optional[dict[str, Any]]:
         key = target_date.strftime("%A").lower()
@@ -238,13 +263,21 @@ class ClinicBookingEngine:
         # 1. Emergency Triage Guardrail
         if any(kw in lower for kw in EMERGENCY_KEYWORDS):
             self.sessions.reset_session(user_phone)
-            await self.wa.send_text(
-                user_phone,
+            emergency_text = (
                 "🚨 *Urgent Medical Alert*\n\n"
                 "Please do not wait for an online slot if you have severe bleeding, trauma, chest pain, or breathing trouble.\n\n"
                 f"• *Call Clinic Desk Now:* {settings.CLINIC_EMERGENCY_PHONE}\n"
-                "• *Or visit the nearest Hospital Emergency Room immediately.*",
+                "• *Or visit the nearest Hospital Emergency Room immediately.*"
             )
+            try:
+                await self.wa.send_ai_buttons(
+                    user_phone,
+                    emergency_text,
+                    [{"id": "ai_human", "title": ux_copy.TITLE_CALLBACK}],
+                )
+            except Exception:
+                logger.warning("emergency_button_send_failed", exc_info=True)
+                await self.wa.send_text(user_phone, emergency_text)
             return
 
         # 2. Doctor Admin Commands
@@ -338,6 +371,11 @@ class ClinicBookingEngine:
                 )
                 return
 
+            if item_id.startswith("cancel_"):
+                bid = item_id.replace("cancel_", "").upper()
+                await self._handle_ask_cancel_confirmation(user_phone, effective_name, bid)
+                return
+
             if item_id == "menu_cancel":
                 await self._handle_ask_cancel_confirmation(user_phone, effective_name)
                 return
@@ -375,11 +413,26 @@ class ClinicBookingEngine:
             # 24h Reminder Actions
             if item_id.startswith("rem_confirm_"):
                 bid = item_id.replace("rem_confirm_", "").upper()
-                self.gws.confirm_booking_attendance(bid)
-                await self.wa.send_text(
-                    user_phone,
-                    f"✅ Thank you, {effective_name}! Your appointment ({bid}) is confirmed. See you soon!",
-                )
+                try:
+                    result = await google_services.mark_booking_visit_confirmed(bid)
+                except Exception:
+                    logger.warning("reminder_confirm_store_failed", exc_info=True)
+                    await self.wa.send_text(
+                        user_phone,
+                        "Thanks! We've noted it. See you soon 😊",
+                    )
+                    return
+
+                if result in ("confirmed", "already_confirmed"):
+                    await self.wa.send_text(
+                        user_phone,
+                        "Thank you! Your visit is confirmed. We look forward to seeing you 😊",
+                    )
+                else:
+                    await self.wa.send_text(
+                        user_phone,
+                        "This booking is no longer active. Message us anytime if you'd like to book again.",
+                    )
                 return
             if item_id.startswith("rem_cancel_"):
                 bid = item_id.replace("rem_cancel_", "").upper()
@@ -452,6 +505,20 @@ class ClinicBookingEngine:
             await self._handle_ask_cancel_confirmation(user_phone, effective_name)
             return
 
+        if ux_copy.matches_update_intent(raw):
+            try:
+                active_booking = self.gws.get_active_booking_for_user(user_phone=user_phone)
+            except Exception:
+                active_booking = None
+                logger.warning("update_intent_lookup_failed", exc_info=True)
+            if active_booking:
+                await self._handle_start_reschedule(
+                    user_phone,
+                    effective_name,
+                    active_booking["booking_id"],
+                )
+                return
+
         # 5. Hybrid AI Enquiry Fallback
         ai_enquiry._ACTIVE_ROUTER = self
         async with httpx.AsyncClient(
@@ -504,7 +571,22 @@ class ClinicBookingEngine:
                         (f"cancel_ask_{bid}", "Cancel Visit"),
                         ("menu_book", "Book Another"),
                     ],
-                    footer_text=self._helpline_footer,
+                )
+                return
+
+            try:
+                await self.wa.send_ai_buttons(
+                    user_phone,
+                    ux_copy.build_greeting_body(patient_name),
+                    ux_copy.greeting_buttons(),
+                )
+                return
+            except Exception:
+                logger.warning("quiet_greeting_send_failed", exc_info=True)
+                await self.wa.send_text(
+                    user_phone,
+                    f"Hi {patient_name}! 👋 Welcome to *{settings.CLINIC_NAME}*.\n\n"
+                    "Which day would you like to book your doctor visit?",
                 )
                 return
 
@@ -566,7 +648,6 @@ class ClinicBookingEngine:
             header_text="Reschedule Visit" if preserve_reschedule_id else "Book Appointment",
             body_text=intro,
             buttons=buttons,
-            footer_text=self._helpline_footer,
         )
 
     async def _send_more_dates_list(
@@ -593,7 +674,6 @@ class ClinicBookingEngine:
             body_text=f"Select a date for *{service}*:",
             button_label="Pick Date",
             sections=[{"title": "Open Clinic Days", "rows": rows}],
-            footer_text=self._helpline_footer,
         )
 
     async def _handle_date_selected(
@@ -634,7 +714,6 @@ class ClinicBookingEngine:
                     ("waitlist_yes", "Yes, Notify Me"),
                     ("menu_book", "Pick Another Day"),
                 ],
-                footer_text=self._helpline_footer,
             )
             return
 
@@ -669,7 +748,6 @@ class ClinicBookingEngine:
                 f"Shall I book *{earliest}* for you?"
             ),
             buttons=buttons,
-            footer_text=self._helpline_footer,
         )
 
     async def _send_slot_list_for_day(
@@ -719,7 +797,6 @@ class ClinicBookingEngine:
             body_text=f"Pick any open time for *{service}* on *{pretty_d}*:",
             button_label="Choose Time",
             sections=sections,
-            footer_text=self._helpline_footer,
         )
 
     async def _send_service_list(
@@ -746,7 +823,6 @@ class ClinicBookingEngine:
             body_text=prefix_text or f"Which treatment or checkup do you need, {patient_name}?",
             button_label="Choose Treatment",
             sections=[{"title": "Available Services", "rows": rows}],
-            footer_text=self._helpline_footer,
         )
 
     async def _handle_service_selected(
@@ -781,7 +857,6 @@ class ClinicBookingEngine:
             header_text=chosen["service_name"],
             body_text=f"Which day would you like to come in for *{chosen['service_name']}*?",
             buttons=buttons,
-            footer_text=self._helpline_footer,
         )
 
     # =========================================================================
@@ -871,24 +946,17 @@ class ClinicBookingEngine:
             logger.warning("Failed to suppress nudge after booking", exc_info=True)
         pretty_d = _format_pretty_date(chosen_slot["date"])
         new_bid = booking["booking_id"]
-        header_label = "✅ Visit Rescheduled!" if old_booking else "✅ Appointment Confirmed!"
+        intro = f"See you soon, *{patient_name}*!"
 
-        await self.wa.send_interactive_buttons(
-            to_phone=user_phone,
-            header_text=header_label,
-            body_text=(
-                f"See you soon, *{patient_name}*!\n\n"
-                f"🗓️ *{pretty_d} at {chosen_slot['display_time']}*\n"
-                f"🩺 {service}\n"
-                f"📍 *Clinic Location:* {settings.CLINIC_MAPS_URL}\n\n"
-                f"Please arrive 10 minutes early.\n"
-                f"_Ref: {new_bid}_"
+        await self.wa.send_text(
+            user_phone,
+            self._boarding_pass_text(
+                intro=intro,
+                pretty_date=pretty_d,
+                display_time=chosen_slot["display_time"],
+                service=service,
+                booking_id=new_bid,
             ),
-            buttons=[
-                (f"resched_start_{new_bid}", "Reschedule"),
-                (f"cancel_ask_{new_bid}", "Cancel Visit"),
-            ],
-            footer_text=self._helpline_footer,
         )
 
         # If rescheduling freed an old chair (>= 60 mins away), alert the Top-3 Priority Waitlist
@@ -965,7 +1033,6 @@ class ClinicBookingEngine:
                 (f"cancel_confirm_{bid}", "Yes, Cancel It"),
                 ("cancel_keep", "No, Keep Visit"),
             ],
-            footer_text=self._helpline_footer,
         )
 
     async def _handle_view_my_booking(self, user_phone: str, patient_name: str) -> None:
@@ -998,7 +1065,6 @@ class ClinicBookingEngine:
                 (f"cancel_ask_{bid}", "Cancel Visit"),
                 ("menu_book", "Book Another"),
             ],
-            footer_text=self._helpline_footer,
         )
 
     # =========================================================================
@@ -1066,7 +1132,6 @@ class ClinicBookingEngine:
             buttons=[
                 ("menu_book", "Book New Day"),
             ],
-            footer_text=self._helpline_footer,
         )
 
         await self._broadcast_waitlist_for_freed_booking(booking, exclude_phone=user_phone)
@@ -1147,7 +1212,6 @@ class ClinicBookingEngine:
                         ("claim_yes", "Yes, Book Now"),
                         ("claim_no", "No Thanks"),
                     ],
-                    footer_text=self._helpline_footer,
                 )
             except Exception as exc:
                 logger.exception(
@@ -1206,7 +1270,6 @@ class ClinicBookingEngine:
                         ),
                         button_label="Choose Time",
                         sections=[{"title": "Available Times", "rows": rows}],
-                        footer_text=self._helpline_footer,
                     )
                 else:
                     self.sessions.reset_session(user_phone)
@@ -1243,21 +1306,15 @@ class ClinicBookingEngine:
 
         pretty_d = _format_pretty_date(slot["date"])
         new_bid = booking["booking_id"]
-        await self.wa.send_interactive_buttons(
-            to_phone=user_phone,
-            header_text="🎉 Slot Claimed!",
-            body_text=(
-                f"We look forward to seeing you, *{patient_name}*!\n\n"
-                f"🗓️ *{pretty_d} at {slot['display_time']}*\n"
-                f"🩺 {service}\n"
-                f"📍 *Clinic Location:* {settings.CLINIC_MAPS_URL}\n"
-                f"_Ref: {new_bid}_"
+        await self.wa.send_text(
+            user_phone,
+            self._boarding_pass_text(
+                intro=f"We look forward to seeing you, *{patient_name}*!",
+                pretty_date=pretty_d,
+                display_time=slot["display_time"],
+                service=service,
+                booking_id=new_bid,
             ),
-            buttons=[
-                (f"resched_start_{new_bid}", "Reschedule"),
-                (f"cancel_ask_{new_bid}", "Cancel Visit"),
-            ],
-            footer_text=self._helpline_footer,
         )
 
     # =========================================================================

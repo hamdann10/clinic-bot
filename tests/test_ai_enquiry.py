@@ -261,11 +261,11 @@ def test_choose_buttons_exact_mapping():
     out_of_scope = AIReply.model_validate(_reply(intent="out_of_scope"))
     enquiry = AIReply.model_validate(_reply(intent="enquiry"))
 
-    assert [b["id"] for b in choose_buttons(handoff)] == ["express_book"]
-    assert [b["id"] for b in choose_buttons(ready)] == [
-        "express_book",
+    assert [b["id"] for b in choose_buttons(handoff)] == [
         "ai_human",
+        "express_book",
     ]
+    assert [b["id"] for b in choose_buttons(ready)] == ["express_book"]
     assert [b["id"] for b in choose_buttons(out_of_scope)] == [
         "ai_services",
         "express_book",
@@ -273,7 +273,6 @@ def test_choose_buttons_exact_mapping():
     assert [b["id"] for b in choose_buttons(enquiry)] == [
         "express_book",
         "ai_services",
-        "ai_human",
     ]
     assert all(len(b["title"]) <= 20 for b in choose_buttons(enquiry))
 
@@ -320,7 +319,6 @@ async def test_handle_free_text_enquiry_sends_one_bubble_and_writes_history(monk
     assert [b["id"] for b in args[2]] == [
         "express_book",
         "ai_services",
-        "ai_human",
     ]
     assert session_store.append_ai_turn.call_count == 2
     google_services.upsert_lead.assert_awaited_once()
@@ -364,7 +362,7 @@ async def test_handle_free_text_handoff_alerts_and_uses_book_button(monkeypatch)
     assert result is True
     ai_enquiry._alert_reception.assert_awaited_once()
     args = whatsapp_client.send_ai_buttons.await_args.args
-    assert [b["id"] for b in args[2]] == ["express_book"]
+    assert [b["id"] for b in args[2]] == ["ai_human", "express_book"]
     assert google_services.upsert_lead.await_args.args[5] == "Callback Requested"
 
 
@@ -402,8 +400,9 @@ async def test_handle_free_text_rate_limit_skips_http(monkeypatch):
 
     await ai_enquiry.drain_background_tasks()
 
-    assert result is False
+    assert result is True
     assert ai_enquiry.call_groq.await_count == 2
+    assert whatsapp_client.send_ai_buttons.await_args.args[1] == ai_enquiry.RATE_LIMIT_TEXT
 
 
 async def test_handle_free_text_duplicate_message_id_is_ignored(monkeypatch):

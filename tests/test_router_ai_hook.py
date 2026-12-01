@@ -91,7 +91,6 @@ async def test_router_enquiry_uses_one_ai_bubble_and_history(engine, monkeypatch
     assert [button["id"] for button in args[2]] == [
         "express_book",
         "ai_services",
-        "ai_human",
     ]
     assert session_store.append_ai_turn.call_count == 2
     google_services.upsert_lead.assert_awaited_once()
@@ -222,7 +221,7 @@ async def test_failing_mark_lead_booked_does_not_break_booking(engine, monkeypat
     await engine._handle_confirm_slot(phone, "Test User", session, slot_idx=0)
     await ai_enquiry.drain_background_tasks()
 
-    engine.wa.send_interactive_buttons.assert_awaited_once()
+    engine.wa.send_text.assert_awaited_once()
 
 
 async def test_ai_disabled_skips_http_and_uses_default_greeting(engine, monkeypatch):

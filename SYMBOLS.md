@@ -53,3 +53,52 @@
 | SESSION_INIT_FN | `session_store.py:LocalSessionStore._init_db` | Line 30 |
 | SESSION_CONN | `session_store.py:LocalSessionStore._connect` | Line 23 |
 | MASK_FN | `none` | No masking helper exists today |
+
+## Sprint 3
+
+| Key | Value (file:name or file:line) | Notes |
+|---|---|---|
+| CLINIC_NOW_FN | `datetime.now(settings.tz)` | Inline clinic-timezone clock; `settings.tz` is the ZoneInfo property |
+| GREETING_FN | `booking_engine.py:ClinicBookingEngine._send_day_first_greeting` | Default/first-contact greeting builder |
+| GREETING_FIRST_NAME_SITES | `booking_engine.py:495,516,560` | Greeting name interpolations |
+| HELPLINE_FOOTER_SITES | `booking_engine.py:507,569,596,637,672,722,749,784,891,968,1001,1069,1150,1209,1260` | `footer_text=self._helpline_footer` sites |
+| HELPLINE_LITERAL | `booking_engine.py:99-100` | `settings.CLINIC_EMERGENCY_PHONE` inside `_helpline_footer` |
+| MAPS_LITERAL | `booking_engine.py:499`, `scheduler.py:232`, `config.py:20` | `settings.CLINIC_MAPS_URL` |
+| CLINIC_NAME_LITERALS | `booking_engine.py:560`, `scheduler.py:141` | `settings.CLINIC_NAME` |
+| CONFIRM_CARD_FNS | `booking_engine.py:874-895`, `booking_engine.py:1257-1260` | Fresh + waitlist-recovery confirmation builders |
+| CANCEL_TEXT_TRIGGERS | `booking_engine.py:451` | `("cancel", "cancel booking", "cancel appointment")` |
+| RESCHEDULE_TEXT_TRIGGERS | `none` | No existing typed reschedule phrases; button/update-intent path resolves an active booking |
+| CANCEL_HANDLER | `booking_engine.py:ClinicBookingEngine._handle_ask_cancel_confirmation` | Existing two-step cancel |
+| RESCHEDULE_HANDLER | `booking_engine.py:ClinicBookingEngine._handle_start_reschedule` | Existing swap-not-drop reschedule |
+| RESCHED_BTN_PREFIX | `resched_start_` | Existing reschedule id prefix |
+| ACTIVE_BOOKING_LOOKUP_FN | `google_services.py:GoogleWorkspaceClient.get_active_booking_for_user` | Earliest CONFIRMED booking |
+| BOOKING_ID_CHARSET | `[A-Z0-9-]` | `BK-XXXXXX` ids |
+| BOOKING_LOOKUP_FN | `google_services.py:GoogleWorkspaceClient.get_booking_by_id` | Header-name lookup |
+| BOOKINGS_ID_COL | `booking_id` | Bookings header |
+| BOOKINGS_STATUS_COL | `status` | Bookings header |
+| ACTIVE_STATUSES | `{"CONFIRMED"}` | Active booking status |
+| REMINDER_SEND_FN | `scheduler.py:ClinicReminderScheduler.run_cycle` (24h branch) | Existing reminder sender |
+| EMERGENCY_FN | `booking_engine.py:238-248` | Inline emergency keyword guardrail |
+| EMERGENCY_REPLY_FN | `booking_engine.py:238-248` | Inline emergency reply |
+| EXPRESS_BOOK_FN | `booking_engine.py:282-286` | `express_book` dispatch |
+| STALE_SLOT_MSG_SITES | `booking_engine.py:806` | "That slot list refreshed" message |
+| STALE_CHECK_MECHANISM | `booking_engine.py:799-814` | `offered_slots` + `slot_idx`/time match check |
+| OFFERED_SLOTS_REGISTER_FN | `booking_engine.py:645`, `booking_engine.py:1135` | `offered_slots=` session writes |
+| SLOT_ID_BUILDER_FN | `booking_engine.py:682-689` | `slot_{idx}` list-row ids |
+| SESSION_SET_SERVICE_FN | `session_store.py:LocalSessionStore.update_session` | `pending_service` setter |
+| GENERAL_CONSULT_ID | `svc_general` | Services cache convention |
+| GENERAL_CONSULT_NAME | `General Consultation` | `booking_engine.py:524` |
+| SERVICE_SELECT_ANCHOR | `booking_engine.py:346-348` | `svc_` dispatch |
+| SERVICES_GETTER | `booking_engine.py:ClinicBookingEngine._get_cached_services` | 300 s TTL |
+| SERVICES_MENU_FN | `booking_engine.py:ClinicBookingEngine._send_service_list` | Treatment list |
+| DATE_PICKER_FN | `booking_engine.py:ClinicBookingEngine._send_more_dates_list` | Date list |
+| DAY_WINDOW_FN | `booking_engine.py:ClinicBookingEngine._get_cached_day_settings` | Cached Calendar_Settings windows |
+| AVAILABILITY_FN | `booking_engine.py:ClinicBookingEngine.compute_open_slots` | Existing availability calculation |
+| AI_STATE_RESET_FN | `ai_enquiry.py:_reset_state_for_tests` | Sprint 1 reset helper (wrapped by `_reset_ai_state`) |
+| AI_SPAWN_FN | `ai_enquiry.py:_spawn` | Tracked background task helper |
+| EXTRACT_FN | `main.py:_extract_messages` | Sync webhook extraction |
+| MEDIA_DROP_SITE | `main.py:188-199` | Message dispatch loop |
+| SIGN_HELPER | `main.py:_verify_meta_signature` | HMAC verification |
+| DOCTOR_NUMBERS_SOURCE | `config.py:Settings.DOCTOR_PHONE` | Doctor number |
+| BOOKING_DONE_ANCHOR | `booking_engine.py:836` | `create_booking_record` call in `_handle_confirm_slot` |
+| BUTTON_ID_PATTERN | `booking_engine.py:22-25` | Interactive id regex |

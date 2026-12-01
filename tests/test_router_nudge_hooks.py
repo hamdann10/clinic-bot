@@ -240,6 +240,7 @@ async def test_booking_completion_suppresses_nudge(monkeypatch, tmp_session_db):
     engine.gws.create_calendar_event.return_value = "event-test"
     engine.gws.create_booking_record.return_value = {"booking_id": "BK-TEST"}
     engine.wa = MagicMock()
+    engine.wa.send_text = AsyncMock()
     engine.wa.send_interactive_buttons = AsyncMock()
     engine.sessions = session_store.LocalSessionStore(tmp_session_db)
     engine._settings_cache = {}
@@ -278,6 +279,7 @@ async def test_failing_suppress_does_not_break_booking(monkeypatch, tmp_session_
     engine.gws.create_calendar_event.return_value = "event-test"
     engine.gws.create_booking_record.return_value = {"booking_id": "BK-TEST"}
     engine.wa = MagicMock()
+    engine.wa.send_text = AsyncMock()
     engine.wa.send_interactive_buttons = AsyncMock()
     engine.sessions = session_store.LocalSessionStore(tmp_session_db)
     engine._settings_cache = {}
@@ -293,7 +295,7 @@ async def test_failing_suppress_does_not_break_booking(monkeypatch, tmp_session_
     await engine._handle_confirm_slot(PHONE, "Test User", session, slot_idx=0)
     await ai_enquiry.drain_background_tasks()
 
-    engine.wa.send_interactive_buttons.assert_awaited_once()
+    engine.wa.send_text.assert_awaited_once()
 
 
 async def test_nudge_book_suppresses_and_runs_express_book_path(

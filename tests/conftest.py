@@ -10,9 +10,32 @@ import gspread
 import httpx
 import pytest
 
+import ai_enquiry
 import booking_engine
 import session_store
 from session_store import LocalSessionStore
+
+
+@pytest.fixture(autouse=True)
+def _reset_sprint3_state():
+    """Isolate Sprint 3 in-memory dedupe/cooldown state around every test."""
+    import importlib
+
+    def _reset() -> None:
+        reset_ai = getattr(ai_enquiry, "_reset_ai_state", None)
+        if callable(reset_ai):
+            reset_ai()
+        try:
+            media_intake = importlib.import_module("media_intake")
+        except Exception:
+            media_intake = None
+        reset_media = getattr(media_intake, "_reset_media_state", None) if media_intake else None
+        if callable(reset_media):
+            reset_media()
+
+    _reset()
+    yield
+    _reset()
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +77,109 @@ def mock_wa() -> MagicMock:
     wa.send_template = AsyncMock(return_value={})
     wa.send_ai_buttons = AsyncMock(return_value={})
     return wa
+
+
+def _call_args_list(method: Any) -> list[Any]:
+    return list(getattr(method, "await_args_list", []) or [])
+
+
+def _collect_interactive(mock_wa: Any) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+
+    for call in _call_args_list(mock_wa.send_ai_buttons):
+        args = call.args
+        if len(args) >= 3:
+            payloads.append(
+                {
+                    "type": "button",
+                    "to": args[0],
+                    "body": args[1],
+                    "buttons": list(args[2]),
+                }
+            )
+
+    for call in _call_args_list(mock_wa.send_interactive_buttons):
+        kwargs = call.kwargs
+        args = call.args
+        payloads.append(
+            {
+                "type": "button",
+                "to": kwargs.get("to_phone", args[0] if args else ""),
+                "body": kwargs.get("body_text", args[1] if len(args) > 1 else ""),
+                "buttons": [
+                    {"id": btn[0], "title": btn[1]}
+                    for btn in kwargs.get("buttons", args[2] if len(args) > 2 else [])
+                ],
+                "header": kwargs.get("header_text"),
+                "footer": kwargs.get("footer_text"),
+            }
+        )
+
+    for call in _call_args_list(mock_wa.send_interactive_list):
+        kwargs = call.kwargs
+        args = call.args
+        rows = []
+        for section in kwargs.get("sections", args[3] if len(args) > 3 else []):
+            rows.extend(section.get("rows", []))
+        payloads.append(
+            {
+                "type": "list",
+                "to": kwargs.get("to_phone", args[0] if args else ""),
+                "body": kwargs.get("body_text", args[1] if len(args) > 1 else ""),
+                "rows": rows,
+                "header": kwargs.get("header_text"),
+                "footer": kwargs.get("footer_text"),
+            }
+        )
+
+    return payloads
+
+
+def _collect_texts(mock_wa: Any) -> list[str]:
+    return [
+        str(call.args[1])
+        for call in _call_args_list(mock_wa.send_text)
+        if len(call.args) >= 2
+    ]
+
+
+def _collect_reply_buttons(mock_wa: Any) -> list[dict[str, str]]:
+    buttons: list[dict[str, str]] = []
+    for payload in _collect_interactive(mock_wa):
+        buttons.extend(payload.get("buttons", []))
+    return buttons
+
+
+def _collect_list_titles(mock_wa: Any) -> list[str]:
+    titles: list[str] = []
+    for payload in _collect_interactive(mock_wa):
+        for row in payload.get("rows", []):
+            titles.append(str(row.get("title", "")))
+    return titles
+
+
+@pytest.fixture
+def sent_interactive(mock_wa) -> list[dict[str, Any]]:
+    """Every interactive payload captured by mock_wa, in send order."""
+    return _collect_interactive(mock_wa)
+
+
+@pytest.fixture
+def sent_texts(mock_wa) -> list[str]:
+    """Every plain-text body captured by mock_wa, in send order."""
+    return _collect_texts(mock_wa)
+
+
+@pytest.fixture
+def all_reply_buttons(mock_wa) -> list[dict[str, str]]:
+    """Flattened reply buttons across every interactive send."""
+    return _collect_reply_buttons(mock_wa)
+
+
+@pytest.fixture
+def all_list_row_titles(mock_wa) -> list[str]:
+    """Flattened list-row titles across every list send."""
+    return _collect_list_titles(mock_wa)
 
 
 @pytest.fixture

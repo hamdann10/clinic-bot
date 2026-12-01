@@ -201,4 +201,4 @@ async def test_booking_completion_clears_ai_history(engine, monkeypatch):
     await ai_enquiry.drain_background_tasks()
 
     assert engine.sessions.get_ai_history(phone) == []
-    engine.wa.send_interactive_buttons.assert_awaited_once()
+    engine.wa.send_text.assert_awaited_once()

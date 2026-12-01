@@ -26,9 +26,15 @@ BTN_HUMAN = "ai_human"
 BUTTON_TITLES = {
     BTN_BOOK: "Book Consultation",
     BTN_SERVICES: "See Treatments",
-    BTN_HUMAN: "Talk to Reception",
+    BTN_HUMAN: "Request Callback",
 }
 HANDOFF_ACK_TEXT = "Thank you. Our reception team will call you back shortly. 🙏"
+RATE_LIMIT_TEXT = (
+    "You've sent a few messages, and I want to make sure you get the right help 😊 "
+    "Our team can call you directly, or you can book a consultation."
+)
+_ALERT_DEDUPE_WINDOW_S = 600.0
+_RL_NOTIFY_WINDOW_S = 3600.0
 FALLBACK_BANNED_PATTERNS = [
     r"(?i)\bguarantee[sd]?\b",
     r"100\s*%",
@@ -68,6 +74,8 @@ _WINDOW_BUCKETS: Dict[str, Deque[float]] = {}
 _WINDOW_BUCKETS_MAX_PHONES = 5000
 _BACKGROUND_TASKS: Set[asyncio.Task[Any]] = set()
 _ACTIVE_ROUTER: Any = None
+_alert_recent: Dict[str, float] = {}
+_rl_notified: Dict[str, float] = {}
 
 AI_FALLBACK_TEXT = (
     "Thanks for your message — you've reached us several times in a short span. "
@@ -278,13 +286,15 @@ async def call_groq(
 
 def choose_buttons(reply: AIReply) -> List[Dict[str, str]]:
     if reply.handoff_human or reply.intent == "human_handoff":
-        ids = [BTN_BOOK]
+        ids = [BTN_HUMAN, BTN_BOOK]
     elif reply.intent == "ready_to_book":
-        ids = [BTN_BOOK, BTN_HUMAN]
+        ids = [BTN_BOOK]
     elif reply.intent == "out_of_scope":
         ids = [BTN_SERVICES, BTN_BOOK]
+    elif reply.intent == "enquiry" and reply.suggested_service_id is not None:
+        ids = [BTN_BOOK]
     else:
-        ids = [BTN_BOOK, BTN_SERVICES, BTN_HUMAN]
+        ids = [BTN_BOOK, BTN_SERVICES]
     return [{"id": button_id, "title": BUTTON_TITLES[button_id]} for button_id in ids]
 
 
@@ -376,6 +386,13 @@ async def _dispatch_express_book(phone: str, whatsapp_name: str) -> None:
 
 
 async def _alert_reception(phone: str, whatsapp_name: str, concern_summary: str) -> None:
+    key = str(phone)
+    now = time.monotonic()
+    last = _alert_recent.get(key)
+    if last is not None and (now - last) < _ALERT_DEDUPE_WINDOW_S:
+        logger.info("alert_deduped phone=%s", _mask(key))
+        return
+
     alert_phone = str(settings.reception_alert_phone or "").strip()
     if not alert_phone:
         logger.warning("reception_alert_skipped")
@@ -390,6 +407,7 @@ async def _alert_reception(phone: str, whatsapp_name: str, concern_summary: str)
     )
     try:
         await whatsapp_client.WhatsAppClient().send_text(alert_phone, text)
+        _alert_recent[key] = now
     except Exception:
         logger.warning("reception_alert_failed", exc_info=True)
 
@@ -454,8 +472,32 @@ async def handle_free_text(
             return True
 
         if _rate_limited(phone):
+            key = str(phone)
+            now = time.monotonic()
+            last = _rl_notified.get(key)
+            if last is not None and (now - last) < _RL_NOTIFY_WINDOW_S:
+                return False
+            _rl_notified[key] = now
+            try:
+                await whatsapp_client.send_ai_buttons(
+                    phone,
+                    RATE_LIMIT_TEXT,
+                    [
+                        {"id": BTN_HUMAN, "title": BUTTON_TITLES[BTN_HUMAN]},
+                        {"id": BTN_BOOK, "title": BUTTON_TITLES[BTN_BOOK]},
+                    ],
+                )
+            except Exception:
+                logger.warning(
+                    "ai_enquiry_rate_limit_send_failed phone=%s", _mask(phone), exc_info=True
+                )
+                return False
+            try:
+                session_store.suppress_nudge(phone)
+            except Exception:
+                logger.warning("nudge_hook_failed", exc_info=True)
             logger.warning("ai_enquiry_fallback reason=rate_limited phone=%s", _mask(phone))
-            return False
+            return True
 
         entries = await google_services.get_clinic_kb()
         service_ids = await _get_service_ids()
@@ -557,7 +599,7 @@ async def handle_ai_human_button(phone: str, whatsapp_name: str) -> None:
         logger.warning("nudge_hook_failed", exc_info=True)
 
     try:
-        await _alert_reception(phone, whatsapp_name, "Tapped 'Talk to Reception'")
+        await _alert_reception(phone, whatsapp_name, "Tapped 'Request Callback'")
     except Exception:
         logger.warning("Failed to send AI human alert", exc_info=True)
 
@@ -567,11 +609,17 @@ async def handle_ai_human_button(phone: str, whatsapp_name: str) -> None:
         logger.warning("Failed to send AI human acknowledgement", exc_info=True)
 
 
-def _reset_state_for_tests() -> None:
+def _reset_ai_state() -> None:
     global _ACTIVE_ROUTER
 
     _SEEN_IDS.clear()
     _RATE_BUCKETS.clear()
     _WINDOW_BUCKETS.clear()
     _BACKGROUND_TASKS.clear()
+    _alert_recent.clear()
+    _rl_notified.clear()
     _ACTIVE_ROUTER = None
+
+
+def _reset_state_for_tests() -> None:
+    _reset_ai_state()

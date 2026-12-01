@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 import nudge
 import session_store
+import ux_copy
 from config import get_settings
 from google_services import GoogleWorkspaceClient
 from session_store import LocalSessionStore
@@ -34,6 +35,26 @@ class NudgeStats:
 def _mask_phone(phone: str) -> str:
     digits = re.sub(r"\D", "", str(phone))
     return "******" + digits[-4:]
+
+
+def build_reminder_buttons(booking_id: str) -> list[dict[str, str]]:
+    """Builds the 24h reminder's three reply buttons, reusing existing action ids."""
+    buttons = [
+        {
+            "id": f"rem_confirm_{booking_id}",
+            "title": ux_copy.TITLE_CONFIRM_VISIT,
+        },
+        {
+            "id": f"resched_start_{booking_id}",
+            "title": ux_copy.TITLE_RESCHEDULE,
+        },
+        {
+            "id": f"cancel_{booking_id}",
+            "title": ux_copy.TITLE_CANCEL,
+        },
+    ]
+    ux_copy.assert_reply_buttons(buttons)
+    return buttons
 
 
 async def run_nudge_pass(now: Optional[datetime] = None) -> NudgeStats:
@@ -195,21 +216,25 @@ class ClinicReminderScheduler:
                         button_payloads=[f"rem_confirm_{bid}", f"resched_start_{bid}", f"cancel_ask_{bid}"],
                     )
                 else:
-                    await self.wa.send_interactive_buttons(
-                        to_phone=item["user_phone"],
-                        header_text="⏰ Appointment Reminder",
-                        body_text=(
-                            f"Hi {item['patient_name']}, reminder for your *{item['service']}* "
-                            f"appointment {when_phrase} at *{pretty_time}*.\n\n"
-                            "Please confirm or update your visit below:"
-                        ),
-                        buttons=[
-                            (f"rem_confirm_{bid}", "Confirm Visit"),
-                            (f"resched_start_{bid}", "Reschedule"),
-                            (f"cancel_ask_{bid}", "Cancel Visit"),
-                        ],
-                        footer_text=f"Booking ID: {bid}",
+                    reminder_body = (
+                        f"Hi {item['patient_name']}, reminder for your *{item['service']}* "
+                        f"appointment {when_phrase} at *{pretty_time}*.\n\n"
+                        "Please confirm or update your visit below:"
                     )
+                    try:
+                        if len(reminder_body) > 1024:
+                            raise ValueError("reminder_body_too_long")
+                        await self.wa.send_ai_buttons(
+                            item["user_phone"],
+                            reminder_body,
+                            build_reminder_buttons(bid),
+                        )
+                    except Exception:
+                        logger.warning(
+                            "24h reminder interactive send failed; using plain text",
+                            exc_info=True,
+                        )
+                        await self.wa.send_text(item["user_phone"], reminder_body)
 
                 await asyncio.to_thread(self.gws.mark_reminder_sent, item["_row_idx"])
                 reminders_sent += 1
@@ -236,7 +261,6 @@ class ClinicReminderScheduler:
                         (f"resched_start_{bid}", "Reschedule"),
                         (f"cancel_ask_{bid}", "Cancel Visit"),
                     ],
-                    footer_text=f"Need help? Call {settings.CLINIC_EMERGENCY_PHONE}",
                 )
 
                 await asyncio.to_thread(self.gws.mark_2h_reminder_sent, item["_row_idx"])

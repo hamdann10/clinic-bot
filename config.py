@@ -1,4 +1,5 @@
 from functools import lru_cache
+import re
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -60,6 +61,11 @@ class Settings(BaseSettings):
     nudge_delay_minutes: int = Field(15, ge=1, le=1379)
     consultation_fee_label: str = ""
 
+    # Sprint 3: clinic identity (blank = safe default, never a fake placeholder)
+    clinic_display_name: str = ""
+    clinic_helpline: str = ""
+    clinic_maps_url: str = ""
+
     # Production hardening
     META_APP_SECRET: str = ""
     ENV: str = "development"
@@ -79,6 +85,36 @@ class Settings(BaseSettings):
         value = str(value).strip()
         if len(value) > 24:
             raise ValueError("consultation_fee_label_too_long")
+        return value
+
+    @field_validator("clinic_display_name")
+    @classmethod
+    def _clean_clinic_display_name(cls, value: str) -> str:
+        value = str(value).strip()
+        if len(value) > 60:
+            raise ValueError("clinic_display_name_too_long")
+        return value
+
+    @field_validator("clinic_helpline")
+    @classmethod
+    def _clean_clinic_helpline(cls, value: str) -> str:
+        value = str(value).strip()
+        if not value:
+            return ""
+        if not re.fullmatch(r"^\+?[0-9][0-9 \-]{5,18}[0-9]$", value):
+            raise ValueError("invalid_clinic_helpline")
+        return value
+
+    @field_validator("clinic_maps_url")
+    @classmethod
+    def _clean_clinic_maps_url(cls, value: str) -> str:
+        value = str(value).strip()
+        if not value:
+            return ""
+        if len(value) > 300:
+            raise ValueError("clinic_maps_url_too_long")
+        if not value.startswith("https://"):
+            raise ValueError("invalid_clinic_maps_url")
         return value
 
     @property
