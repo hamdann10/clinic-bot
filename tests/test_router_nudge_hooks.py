@@ -301,14 +301,12 @@ async def test_failing_suppress_does_not_break_booking(monkeypatch, tmp_session_
 async def test_nudge_book_suppresses_and_runs_express_book_path(
     engine, monkeypatch, tmp_session_db
 ):
-    confirm = AsyncMock()
-    monkeypatch.setattr(engine, "_handle_confirm_slot", confirm)
+    express = AsyncMock(return_value=True)
+    monkeypatch.setattr(engine, "_start_express_booking", express)
 
     await _send(engine, "Book Consultation (nudge_book)", mid="wamid.nudge.book")
 
-    confirm.assert_awaited_once()
-    assert confirm.await_args.args[:2] == (PHONE, "Test User")
-    assert confirm.await_args.kwargs["slot_idx"] == 0
+    express.assert_awaited_once_with(PHONE, "Test User")
     row = _row(tmp_session_db)
     assert row is not None
     assert row[2] == 1
@@ -458,7 +456,7 @@ async def test_priority_regression_never_calls_ai(
         monkeypatch.setattr(engine, "_handle_confirm_slot", AsyncMock())
         await _send(engine, "1", mid="wamid.priority.n3")
     else:
-        monkeypatch.setattr(engine, "_handle_confirm_slot", AsyncMock())
+        monkeypatch.setattr(engine, "_start_express_booking", AsyncMock())
         await _send(engine, "Book (express_book)", mid="wamid.priority.n4")
 
     handler.assert_not_awaited()

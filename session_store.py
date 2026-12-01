@@ -23,6 +23,8 @@ NUDGE_MAX_AGE_HOURS = 23
 NUDGE_EPOCH_SENTINEL = "1970-01-01T00:00:00"
 NUDGE_LANGUAGES = ("en", "ml", "manglish")
 
+TREATMENT_CONTEXT_TTL_HOURS = 48
+
 
 @dataclass(frozen=True)
 class NudgeCandidate:
@@ -31,6 +33,13 @@ class NudgeCandidate:
     language: str
     concern_summary: str
     last_enquiry_at: str
+
+
+@dataclass(frozen=True)
+class TreatmentContext:
+    service_id: str
+    service_name: str
+    updated_at: str
 
 
 class LocalSessionStore:
@@ -118,6 +127,16 @@ class LocalSessionStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_enquiry_nudges_due
                 ON enquiry_nudges (suppressed, nudge_sent_at, last_enquiry_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS treatment_context (
+                    phone        TEXT PRIMARY KEY,
+                    service_id   TEXT NOT NULL,
+                    service_name TEXT NOT NULL,
+                    updated_at   TEXT NOT NULL
+                )
                 """
             )
             conn.execute(
@@ -515,6 +534,70 @@ class LocalSessionStore:
             return "en"
         return str(row["language"] or "en")
 
+    def set_treatment_context(
+        self,
+        phone: str,
+        service_id: str,
+        service_name: str,
+        *,
+        now: Optional[datetime] = None,
+    ) -> None:
+        clean_phone = self._nudge_clean_phone(phone)
+        clean_id = str(service_id or "").strip()
+        clean_name = str(service_name or "").strip()[:80]
+        if not clean_id or not clean_name:
+            raise ValueError("invalid_service")
+        now_iso = self._nudge_now_iso(now)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO treatment_context (phone, service_id, service_name, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(phone) DO UPDATE SET
+                    service_id   = excluded.service_id,
+                    service_name = excluded.service_name,
+                    updated_at   = excluded.updated_at
+                """,
+                (clean_phone, clean_id, clean_name, now_iso),
+            )
+            conn.commit()
+
+    def get_treatment_context(
+        self, phone: str, *, now: Optional[datetime] = None
+    ) -> Optional[TreatmentContext]:
+        clean_phone = self._nudge_clean_phone(phone)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT service_id, service_name, updated_at
+                FROM treatment_context
+                WHERE phone = ?
+                """,
+                (clean_phone,),
+            ).fetchone()
+        if row is None:
+            return None
+
+        cutoff_iso = (
+            self._nudge_now_dt(now) - timedelta(hours=TREATMENT_CONTEXT_TTL_HOURS)
+        ).strftime("%Y-%m-%dT%H:%M:%S")
+        if str(row["updated_at"] or "") <= cutoff_iso:
+            return None
+        return TreatmentContext(
+            service_id=str(row["service_id"]),
+            service_name=str(row["service_name"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def clear_treatment_context(self, phone: str) -> None:
+        clean_phone = self._nudge_clean_phone(phone)
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM treatment_context WHERE phone = ?", (clean_phone,)
+            )
+            conn.commit()
+
     def check_and_record_missed_call(
         self, caller_phone: str, cooldown_minutes: int = 60
     ) -> dict[str, Any]:
@@ -645,3 +728,25 @@ def mark_nudge_sent(phone: str, *, now: Optional[datetime] = None) -> bool:
 
 def get_enquiry_language(phone: str) -> str:
     return _get_default_store().get_enquiry_language(phone)
+
+
+def set_treatment_context(
+    phone: str,
+    service_id: str,
+    service_name: str,
+    *,
+    now: Optional[datetime] = None,
+) -> None:
+    _get_default_store().set_treatment_context(
+        phone, service_id, service_name, now=now
+    )
+
+
+def get_treatment_context(
+    phone: str, *, now: Optional[datetime] = None
+) -> Optional[TreatmentContext]:
+    return _get_default_store().get_treatment_context(phone, now=now)
+
+
+def clear_treatment_context(phone: str) -> None:
+    _get_default_store().clear_treatment_context(phone)

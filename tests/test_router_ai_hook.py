@@ -142,8 +142,7 @@ async def test_priority_regression_never_calls_ai(engine, monkeypatch, doctor_ph
         monkeypatch.setattr(engine, "_handle_confirm_slot", slot_handler)
         await _send(engine, "1", mid="wamid.priority.3")
     else:
-        slot_handler = AsyncMock()
-        monkeypatch.setattr(engine, "_handle_confirm_slot", slot_handler)
+        monkeypatch.setattr(engine, "_start_express_booking", AsyncMock())
         await _send(engine, "Book (express_book)", mid="wamid.priority.4")
 
     handler.assert_not_awaited()

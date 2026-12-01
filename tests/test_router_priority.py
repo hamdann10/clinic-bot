@@ -114,14 +114,13 @@ async def test_doctor_off_command_parses_time_range(engine, doctor_phone):
 # ---------------------------------------------------------------------------
 
 
-async def test_express_book_routes_to_confirm_slot(engine, monkeypatch):
-    handler = AsyncMock()
-    monkeypatch.setattr(engine, "_handle_confirm_slot", handler)
+async def test_express_book_routes_to_express_booking(engine, monkeypatch):
+    handler = AsyncMock(return_value=True)
+    monkeypatch.setattr(engine, "_start_express_booking", handler)
 
-    await _send(engine, "Book 9:00 AM (express_book)")
+    await _send(engine, "Book Consultation (express_book)")
 
-    handler.assert_awaited_once()
-    assert handler.await_args.kwargs["slot_idx"] == 0
+    handler.assert_awaited_once_with("919876543210", "Test User")
 
 
 async def test_service_button_routes_to_service_handler(engine, monkeypatch):

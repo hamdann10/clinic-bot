@@ -109,6 +109,21 @@ async def test_list_row_titles_and_bodies(engine, monkeypatch):
                 assert len(row["title"]) <= ux_copy.LIST_TITLE_MAX
 
 
+async def test_no_list_repeats_one_description_on_all_rows(engine, monkeypatch):
+    await _drive_flows(engine, monkeypatch)
+    data = _payloads(engine)
+
+    for call in data["lists"]:
+        kwargs = call.kwargs
+        args = call.args
+        sections = kwargs.get("sections", args[3] if len(args) > 3 else [])
+        for section in sections:
+            rows = section.get("rows", [])
+            descriptions = [row.get("description", "") for row in rows]
+            if len(rows) > 1 and all(descriptions):
+                assert len(set(descriptions)) > 1
+
+
 async def test_no_talk_to_reception_in_driven_flows(engine, monkeypatch):
     await _drive_flows(engine, monkeypatch)
     data = _payloads(engine)

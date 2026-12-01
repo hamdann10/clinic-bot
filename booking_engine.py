@@ -8,6 +8,7 @@ from typing import Any, Optional
 import httpx
 
 import ai_enquiry
+import express_booking
 import google_services
 import nudge
 import session_store
@@ -299,9 +300,7 @@ class ClinicBookingEngine:
                     session_store.suppress_nudge(user_phone)
                 except Exception:
                     logger.warning("Failed to suppress nudge on nudge_book", exc_info=True)
-                await self._handle_confirm_slot(
-                    user_phone, effective_name, session, slot_idx=0
-                )
+                await self._start_express_booking(user_phone, effective_name)
                 return
 
             if item_id == "nudge_callback":
@@ -313,9 +312,17 @@ class ClinicBookingEngine:
                 return
 
             if item_id == "express_book":
-                await self._handle_confirm_slot(
-                    user_phone, effective_name, session, slot_idx=0
+                await self._start_express_booking(user_phone, effective_name)
+                return
+
+            if item_id == "exp_other":
+                await express_booking.open_other_date_time(
+                    user_phone, effective_name
                 )
+                return
+
+            if item_id == "exp_treatment":
+                await self._send_service_list(user_phone, effective_name)
                 return
 
             if item_id == "ai_services":
@@ -365,9 +372,12 @@ class ClinicBookingEngine:
 
             if item_id == "cancel_keep":
                 self.sessions.reset_session(user_phone)
+                first = ux_copy.first_name(effective_name)
                 await self.wa.send_text(
                     user_phone,
-                    f"👍 Got it, {effective_name}! Your appointment remains confirmed. Reply *Hi* anytime.",
+                    f"👍 Got it, {first}! Your appointment remains confirmed. Reply *Hi* anytime."
+                    if first
+                    else "👍 Got it! Your appointment remains confirmed. Reply *Hi* anytime.",
                 )
                 return
 
@@ -445,9 +455,15 @@ class ClinicBookingEngine:
                 self.gws.update_followup_status(
                     fid, status="REVIEW_SENT", feedback="Feeling Great", review_sent=True
                 )
+                first = ux_copy.first_name(effective_name)
+                opener = (
+                    f"🌟 So glad to hear you're feeling great, {first}!"
+                    if first
+                    else "🌟 So glad to hear you're feeling great!"
+                )
                 await self.wa.send_text(
                     user_phone,
-                    f"🌟 So glad to hear you're feeling great, {effective_name}!\n\n"
+                    f"{opener}\n\n"
                     "If our doctor and team took good care of you, a quick 30-second Google review helps other patients find us:\n"
                     f"👉 {settings.GOOGLE_REVIEW_URL}",
                 )
@@ -540,6 +556,22 @@ class ClinicBookingEngine:
     # RECEPTIONIST 2-TAP FLOW
     # =========================================================================
 
+    async def _start_express_booking(
+        self, user_phone: str, patient_name: str
+    ) -> bool:
+        """Shows the one-tap express screen, falling back to the existing date flow."""
+        try:
+            express_booking._ACTIVE_ROUTER = self
+            if await express_booking.send_express_screen(user_phone, patient_name):
+                return True
+        except Exception:
+            logger.warning("express_screen_failed", exc_info=True)
+
+        await self._send_day_first_greeting(
+            user_phone, patient_name, force_new_booking=True
+        )
+        return False
+
     async def _send_day_first_greeting(
         self,
         user_phone: str,
@@ -556,15 +588,17 @@ class ClinicBookingEngine:
                 display_t = start_dt.strftime("%I:%M %p").lstrip("0")
                 bid = existing["booking_id"]
                 self.sessions.reset_session(user_phone)
+                first = ux_copy.first_name(patient_name)
+                maps = ux_copy.maps_link()
 
                 await self.wa.send_interactive_buttons(
                     to_phone=user_phone,
-                    header_text=f"Hi {patient_name}! 👋",
+                    header_text=f"Hi {first}! 👋" if first else "Hi there! 👋",
                     body_text=(
                         f"You have an upcoming *{existing['service']}* visit:\n\n"
                         f"🗓️ *{pretty_d} at {display_t}*\n"
-                        f"📍 {settings.CLINIC_MAPS_URL}\n\n"
-                        "Need to make a change?"
+                        + (f"📍 {maps}\n" if maps else "")
+                        + "\nNeed to make a change?"
                     ),
                     buttons=[
                         (f"resched_start_{bid}", "Reschedule"),
@@ -583,9 +617,11 @@ class ClinicBookingEngine:
                 return
             except Exception:
                 logger.warning("quiet_greeting_send_failed", exc_info=True)
+                first = ux_copy.first_name(patient_name)
+                greeting = f"Hi {first}!" if first else "Hi there!"
                 await self.wa.send_text(
                     user_phone,
-                    f"Hi {patient_name}! 👋 Welcome to *{settings.CLINIC_NAME}*.\n\n"
+                    f"{greeting} 👋 Welcome to *{ux_copy.clinic_name()}*.\n\n"
                     "Which day would you like to book your doctor visit?",
                 )
                 return
@@ -593,9 +629,11 @@ class ClinicBookingEngine:
         open_dates = self._get_next_open_dates(count=7)
         if not open_dates:
             self.sessions.reset_session(user_phone)
+            first = ux_copy.first_name(patient_name)
+            greeting = f"Hi {first}!" if first else "Hi there!"
             await self.wa.send_text(
                 user_phone,
-                f"Hi {patient_name}! 👋 Online booking is currently closed.\n"
+                f"{greeting} 👋 Online booking is currently closed.\n"
                 f"Please call our front desk at *{settings.CLINIC_EMERGENCY_PHONE}*.",
             )
             return
@@ -638,8 +676,10 @@ class ClinicBookingEngine:
         if len(open_dates) > 2:
             buttons.append(("more_dates", "More Dates"))
 
+        first = ux_copy.first_name(patient_name)
+        greeting = f"Hi {first}!" if first else "Hi there!"
         intro = custom_intro or (
-            f"Hi {patient_name}! 👋 Welcome to *{settings.CLINIC_NAME}*.\n\n"
+            f"{greeting} 👋 Welcome to *{ux_copy.clinic_name()}*.\n\n"
             "Which day would you like to book your doctor visit?"
         )
 
@@ -663,7 +703,6 @@ class ClinicBookingEngine:
             {
                 "id": d["id"],
                 "title": d["title"],
-                "description": d["description"],
             }
             for d in open_dates
         ]
@@ -686,7 +725,12 @@ class ClinicBookingEngine:
         try:
             target_date = date.fromisoformat(date_iso)
         except ValueError:
-            await self._send_day_first_greeting(user_phone, patient_name, force_new_booking=True)
+            await self._send_day_first_greeting(
+                user_phone,
+                patient_name,
+                force_new_booking=True,
+                custom_intro="That slot list refreshed-which day would you like to book?",
+            )
             return
 
         slots = self.compute_open_slots(
@@ -733,7 +777,7 @@ class ClinicBookingEngine:
         )
 
         buttons: list[tuple[str, str]] = [
-            ("express_book", f"Book {earliest}"),
+            ("slot_0", f"Book {earliest}"),
             ("day_other_times", "Other Times"),
         ]
         if not session["reschedule_booking_id"]:
@@ -776,7 +820,6 @@ class ClinicBookingEngine:
             row = {
                 "id": f"slot_{idx}",
                 "title": s["display_time"],
-                "description": f"{service} • Tap to confirm",
             }
             if s["period"] == "MORNING":
                 grouped["Morning"].append(row)
@@ -808,19 +851,30 @@ class ClinicBookingEngine:
         services = self._get_cached_services()
         self.sessions.update_session(user_phone, state="AWAITING_SERVICE_CHOICE")
 
-        rows = [
-            {
-                "id": svc["service_id"],
-                "title": svc["service_name"],
-                "description": svc["description"],
-            }
-            for svc in services[:10]
-        ]
+        rows = []
+        for svc in services[:10]:
+            full_name = str(svc.get("service_name", ""))
+            title = ux_copy.truncate_title(full_name)
+            rows.append(
+                {
+                    "id": svc["service_id"],
+                    "title": title,
+                    "description": ux_copy.row_description_for(
+                        full_name, title, str(svc.get("description", ""))
+                    ),
+                }
+            )
 
+        first = ux_copy.first_name(patient_name)
+        default_body = (
+            f"Which treatment or checkup do you need, {first}?"
+            if first
+            else "Which treatment or checkup do you need?"
+        )
         await self.wa.send_interactive_list(
             to_phone=user_phone,
             header_text="Select Treatment",
-            body_text=prefix_text or f"Which treatment or checkup do you need, {patient_name}?",
+            body_text=prefix_text or default_body,
             button_label="Choose Treatment",
             sections=[{"title": "Available Services", "rows": rows}],
         )
@@ -837,6 +891,14 @@ class ClinicBookingEngine:
             pending_service=chosen["service_name"],
             pending_duration_mins=chosen["duration_mins"],
         )
+        try:
+            session_store.set_treatment_context(
+                user_phone,
+                str(chosen.get("service_id", "")),
+                str(chosen.get("service_name", "")),
+            )
+        except Exception:
+            logger.warning("treatment_ctx_failed", exc_info=True)
 
         if session["pending_date"]:
             await self._handle_date_selected(user_phone, patient_name, session["pending_date"])
@@ -944,9 +1006,14 @@ class ClinicBookingEngine:
             session_store.suppress_nudge(user_phone)
         except Exception:
             logger.warning("Failed to suppress nudge after booking", exc_info=True)
+        try:
+            session_store.clear_treatment_context(user_phone)
+        except Exception:
+            logger.warning("treatment_ctx_failed", exc_info=True)
         pretty_d = _format_pretty_date(chosen_slot["date"])
         new_bid = booking["booking_id"]
-        intro = f"See you soon, *{patient_name}*!"
+        first = ux_copy.first_name(patient_name)
+        intro = f"See you soon, *{first}*!" if first else "See you soon!"
 
         await self.wa.send_text(
             user_phone,
@@ -1051,14 +1118,15 @@ class ClinicBookingEngine:
         display_t = start_dt.strftime("%I:%M %p").lstrip("0")
         bid = booking["booking_id"]
 
+        maps = ux_copy.maps_link()
         await self.wa.send_interactive_buttons(
             to_phone=user_phone,
             header_text="Your Appointment",
             body_text=(
                 f"🗓️ *{pretty_d} at {display_t}*\n"
                 f"🩺 {booking['service']}\n"
-                f"📍 {settings.CLINIC_MAPS_URL}\n"
-                f"_Ref: {bid}_"
+                + (f"📍 {maps}\n" if maps else "")
+                + f"_Ref: {bid}_"
             ),
             buttons=[
                 (f"resched_start_{bid}", "Reschedule"),
@@ -1200,12 +1268,14 @@ class ClinicBookingEngine:
                 offered_slots=[recovered_slot],
             )
 
+            first = ux_copy.first_name(candidate["patient_name"])
+            greeting = f"Hi {first}," if first else "Hi,"
             try:
                 await self.wa.send_interactive_buttons(
                     to_phone=candidate["user_phone"],
                     header_text="⚡ Earlier Slot Opened!",
                     body_text=(
-                        f"Hi {candidate['patient_name']}, a slot just opened on *{pretty_d} at {display_t}*!\n\n"
+                        f"{greeting} a slot just opened on *{pretty_d} at {display_t}*!\n\n"
                         "Tap below to claim it now:"
                     ),
                     buttons=[
@@ -1257,15 +1327,16 @@ class ClinicBookingEngine:
                         {
                             "id": f"slot_{idx}",
                             "title": s["display_time"],
-                            "description": f"{service} • Next available",
                         }
                         for idx, s in enumerate(alt_slots[:10])
                     ]
+                    first = ux_copy.first_name(patient_name)
+                    sorry = f"Sorry {first}," if first else "Sorry,"
                     await self.wa.send_interactive_list(
                         to_phone=user_phone,
                         header_text="Slot Just Taken",
                         body_text=(
-                            f"Sorry {patient_name}, *{slot['display_time']}* was just claimed!\n\n"
+                            f"{sorry} *{slot['display_time']}* was just claimed!\n\n"
                             f"Pick another open time on *{_format_pretty_date(slot['date'])}* below:"
                         ),
                         button_label="Choose Time",
@@ -1306,10 +1377,16 @@ class ClinicBookingEngine:
 
         pretty_d = _format_pretty_date(slot["date"])
         new_bid = booking["booking_id"]
+        first = ux_copy.first_name(patient_name)
+        intro = (
+            f"We look forward to seeing you, *{first}*!"
+            if first
+            else "We look forward to seeing you!"
+        )
         await self.wa.send_text(
             user_phone,
             self._boarding_pass_text(
-                intro=f"We look forward to seeing you, *{patient_name}*!",
+                intro=intro,
                 pretty_date=pretty_d,
                 display_time=slot["display_time"],
                 service=service,
@@ -1335,7 +1412,7 @@ class ClinicBookingEngine:
             await self.wa.send_template(
                 to_phone=clean_phone,
                 template_name=settings.TEMPLATE_MISSED_CALL,
-                body_params=[settings.CLINIC_NAME],
+                body_params=[ux_copy.clinic_name()],
                 button_payloads=["menu_book", "menu_my_bookings"],
             )
         else:
@@ -1344,7 +1421,7 @@ class ClinicBookingEngine:
                 patient_name="there",
                 force_new_booking=True,
                 custom_intro=(
-                    f"📞 *Sorry we missed your call to {settings.CLINIC_NAME}!*\n\n"
+                    f"📞 *Sorry we missed your call to {ux_copy.clinic_name()}!*\n\n"
                     "Which day would you like to book your doctor visit?"
                 ),
             )

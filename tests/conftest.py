@@ -26,6 +26,17 @@ def _reset_sprint3_state():
         if callable(reset_ai):
             reset_ai()
         try:
+            express_booking = importlib.import_module("express_booking")
+        except Exception:
+            express_booking = None
+        reset_express = (
+            getattr(express_booking, "_reset_express_state", None)
+            if express_booking
+            else None
+        )
+        if callable(reset_express):
+            reset_express()
+        try:
             media_intake = importlib.import_module("media_intake")
         except Exception:
             media_intake = None
