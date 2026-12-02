@@ -1,11 +1,47 @@
+import asyncio
 import logging
-from typing import Any
+from typing import Any, Optional
 import httpx
 
 from config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+# One pooled client per event loop: keeps TCP/TLS connections warm across Meta
+# Graph API calls instead of paying a handshake on every message.
+_client: Optional[httpx.AsyncClient] = None
+_client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+CONNECT_TIMEOUT_S = 5.0
+READ_TIMEOUT_S = 15.0
+
+
+def _get_client() -> httpx.AsyncClient:
+    """Returns the pooled client, recreating it if closed or on a new loop."""
+    global _client, _client_loop
+
+    loop = asyncio.get_running_loop()
+    if _client is None or _client.is_closed or _client_loop is not loop:
+        _client = httpx.AsyncClient(
+            timeout=httpx.Timeout(READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S),
+            limits=httpx.Limits(
+                max_connections=50,
+                max_keepalive_connections=20,
+                keepalive_expiry=30.0,
+            ),
+        )
+        _client_loop = loop
+    return _client
+
+
+async def close_client() -> None:
+    """Closes the pooled client; wired into FastAPI's lifespan shutdown."""
+    global _client, _client_loop
+
+    client, _client, _client_loop = _client, None, None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 class WhatsAppClient:
@@ -17,14 +53,30 @@ class WhatsAppClient:
         }
 
     async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(self.url, headers=self.headers, json=payload)
-            if resp.status_code >= 400:
-                logger.error(
-                    "Meta WhatsApp API error %s: %s", resp.status_code, resp.text
-                )
-            resp.raise_for_status()
-            return resp.json()
+        resp = await _get_client().post(self.url, headers=self.headers, json=payload)
+        if resp.status_code >= 400:
+            logger.error(
+                "Meta WhatsApp API error %s: %s", resp.status_code, resp.text
+            )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def send_typing_indicator(self, message_id: str) -> None:
+        """Shows the native WhatsApp typing bubble; never raises to the caller."""
+        if not message_id:
+            return
+        payload = {
+            "messaging_product": "whatsapp",
+            "status": "read",
+            "message_id": message_id,
+            "typing_indicator": {"type": "text"},
+        }
+        try:
+            await self._post(payload)
+        except Exception as exc:
+            logger.warning(
+                "typing_indicator_failed message_id=%s: %s", message_id, exc
+            )
 
     async def mark_as_read(self, message_id: str) -> None:
         """Marks an incoming WhatsApp message as read (blue ticks)."""
@@ -244,3 +296,8 @@ async def send_ai_buttons(
 ) -> None:
     """Module-level wrapper used by ai_enquiry (keeps the existing HTTP stack)."""
     await WhatsAppClient().send_ai_buttons(to, body, buttons)
+
+
+async def send_typing_indicator(message_id: str) -> None:
+    """Module-level typing indicator helper; safe to queue as a webhook task."""
+    await WhatsAppClient().send_typing_indicator(message_id)

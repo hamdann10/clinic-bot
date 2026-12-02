@@ -1,11 +1,13 @@
 import asyncio
+import inspect
 import logging
 import re
 import time as pytime
 from datetime import datetime, date, time, timedelta
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
+from fastapi import BackgroundTasks
 
 import ai_enquiry
 import express_booking
@@ -21,6 +23,14 @@ from whatsapp_client import WhatsAppClient
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+VISIT_CONFIRM_OK_TEXT = (
+    "Thank you! Your visit is confirmed. We look forward to seeing you 😊"
+)
+VISIT_CONFIRM_INACTIVE_TEXT = (
+    "This booking is no longer active. Message us anytime if you'd like to book again."
+)
+VISIT_CONFIRM_FALLBACK_TEXT = "Thanks! We've noted it. See you soon 😊"
 
 BUTTON_ID_PATTERN = re.compile(
     r"(?:\(([a-z0-9_-]+)\)|^(express_book|ai_services|ai_human|nudge_book|nudge_callback|nudge_later|exp_other|exp_treatment|rem_confirm_[a-z0-9-]+|svc_[a-z0-9_-]+|date_[a-z0-9_-]+|slot_[a-z0-9_-]+|cancel_[a-z0-9_-]+)$)",
@@ -97,6 +107,34 @@ class ClinicBookingEngine:
         self._settings_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
         self._services_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._claim_lock = asyncio.Lock()
+
+    async def _run_after_reply(
+        self,
+        background_tasks: Optional[BackgroundTasks],
+        func: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        """Runs a slow Sheets write after the WhatsApp reply has been sent.
+
+        Live traffic queues the write on FastAPI's BackgroundTasks (0 ms user
+        wait); unit tests pass no ``background_tasks`` so the write runs inline
+        and their mocks stay deterministic.
+        """
+        if background_tasks is not None:
+            background_tasks.add_task(func, *args, **kwargs)
+            return
+
+        try:
+            outcome = func(*args, **kwargs)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:
+            logger.warning(
+                "post_reply_write_failed task=%s",
+                getattr(func, "__name__", repr(func)),
+                exc_info=True,
+            )
 
     def _boarding_pass_text(
         self,
@@ -245,6 +283,7 @@ class ClinicBookingEngine:
         profile_name: str,
         message_id: str,
         message_text: str,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         session = self.sessions.get_session(user_phone)
 
@@ -369,7 +408,12 @@ class ClinicBookingEngine:
 
             if item_id.startswith("cancel_confirm_"):
                 bid = item_id.replace("cancel_confirm_", "").upper()
-                await self._handle_cancel_and_backfill(user_phone, effective_name, booking_id=bid)
+                await self._handle_cancel_and_backfill(
+                    user_phone,
+                    effective_name,
+                    booking_id=bid,
+                    background_tasks=background_tasks,
+                )
                 return
 
             if item_id == "cancel_keep":
@@ -406,7 +450,11 @@ class ClinicBookingEngine:
             # Specific Slot Selected
             if item_id.startswith("slot_") and item_id[5:].isdigit():
                 await self._handle_confirm_slot(
-                    user_phone, effective_name, session, slot_idx=int(item_id[5:])
+                    user_phone,
+                    effective_name,
+                    session,
+                    slot_idx=int(item_id[5:]),
+                    background_tasks=background_tasks,
                 )
                 return
 
@@ -419,32 +467,20 @@ class ClinicBookingEngine:
                 await self._send_day_first_greeting(user_phone, effective_name)
                 return
             if item_id == "claim_yes":
-                await self._handle_claim_waitlist(user_phone, effective_name, session)
+                await self._handle_claim_waitlist(
+                    user_phone,
+                    effective_name,
+                    session,
+                    background_tasks=background_tasks,
+                )
                 return
 
             # 24h Reminder Actions
             if item_id.startswith("rem_confirm_"):
                 bid = item_id.replace("rem_confirm_", "").upper()
-                try:
-                    result = await google_services.mark_booking_visit_confirmed(bid)
-                except Exception:
-                    logger.warning("reminder_confirm_store_failed", exc_info=True)
-                    await self.wa.send_text(
-                        user_phone,
-                        "Thanks! We've noted it. See you soon 😊",
-                    )
-                    return
-
-                if result in ("confirmed", "already_confirmed"):
-                    await self.wa.send_text(
-                        user_phone,
-                        "Thank you! Your visit is confirmed. We look forward to seeing you 😊",
-                    )
-                else:
-                    await self.wa.send_text(
-                        user_phone,
-                        "This booking is no longer active. Message us anytime if you'd like to book again.",
-                    )
+                await self._handle_confirm_visit(
+                    user_phone, bid, background_tasks=background_tasks
+                )
                 return
             if item_id.startswith("rem_cancel_"):
                 bid = item_id.replace("rem_cancel_", "").upper()
@@ -495,19 +531,33 @@ class ClinicBookingEngine:
             return
 
         if state == "AWAITING_DAY_SLOT_CONFIRM" and lower in ("yes", "y", "ok", "book", "confirm", "sheri", "aa"):
-            await self._handle_confirm_slot(user_phone, effective_name, session, slot_idx=0)
+            await self._handle_confirm_slot(
+                user_phone,
+                effective_name,
+                session,
+                slot_idx=0,
+                background_tasks=background_tasks,
+            )
             return
 
         if state in ("AWAITING_SLOT_CHOICE", "AWAITING_DAY_SLOT_CONFIRM"):
             if lower.isdigit() and 1 <= int(lower) <= 10:
                 await self._handle_confirm_slot(
-                    user_phone, effective_name, session, slot_idx=int(lower) - 1
+                    user_phone,
+                    effective_name,
+                    session,
+                    slot_idx=int(lower) - 1,
+                    background_tasks=background_tasks,
                 )
                 return
             parsed_24h = _extract_24h_time(lower)
             if parsed_24h:
                 await self._handle_confirm_slot(
-                    user_phone, effective_name, session, time_24h=parsed_24h
+                    user_phone,
+                    effective_name,
+                    session,
+                    time_24h=parsed_24h,
+                    background_tasks=background_tasks,
                 )
                 return
 
@@ -1029,6 +1079,7 @@ class ClinicBookingEngine:
         session: dict[str, Any],
         slot_idx: Optional[int] = None,
         time_24h: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         offered_slots: list[dict[str, Any]] = session["offered_slots"]
         if not offered_slots:
@@ -1082,23 +1133,18 @@ class ClinicBookingEngine:
             notes=f"Rescheduled from {resched_bid}" if resched_bid else "",
         )
 
-        # Swap-Not-Drop: Release the old appointment now that the new slot is locked in
+        # Swap-Not-Drop: lock the new slot first, release the old one after replying
         old_booking = None
         if resched_bid:
             old_booking = self.gws.get_booking_by_id(resched_bid)
             if old_booking:
                 self.gws.cancel_calendar_event(old_booking["calendar_event_id"])
-                self.gws.mark_booking_cancelled(old_booking["_row_idx"])
 
         self.sessions.reset_session(user_phone)
         try:
             self.sessions.reset_ai_history(user_phone)
         except Exception:
             logger.warning("Failed to reset AI history after booking", exc_info=True)
-        try:
-            ai_enquiry._spawn(google_services.mark_lead_booked(user_phone))
-        except Exception:
-            logger.warning("Failed to mark lead booked", exc_info=True)
         try:
             session_store.suppress_nudge(user_phone)
         except Exception:
@@ -1123,9 +1169,69 @@ class ClinicBookingEngine:
             ),
         )
 
+        # Post-reply Bookings/Leads writes never delay the confirmation message.
+        if old_booking:
+            await self._run_after_reply(
+                background_tasks,
+                self.gws.mark_booking_cancelled,
+                old_booking["_row_idx"],
+            )
+        await self._run_after_reply(
+            background_tasks, google_services.mark_lead_booked, user_phone
+        )
+
         # If rescheduling freed an old chair (>= 60 mins away), alert the Top-3 Priority Waitlist
         if old_booking:
             await self._broadcast_waitlist_for_freed_booking(old_booking, exclude_phone=user_phone)
+
+    async def _handle_confirm_visit(
+        self,
+        user_phone: str,
+        booking_id: str,
+        background_tasks: Optional[BackgroundTasks] = None,
+    ) -> None:
+        """Acknowledges a reminder confirmation instantly, then records it.
+
+        With live ``background_tasks`` the reply goes out before the slow
+        Bookings write; the write then reconciles inactive/unknown bookings.
+        """
+        if background_tasks is not None:
+            await self.wa.send_text(user_phone, VISIT_CONFIRM_OK_TEXT)
+            background_tasks.add_task(
+                self._record_visit_confirmation, user_phone, booking_id
+            )
+            return
+
+        try:
+            result = await google_services.mark_booking_visit_confirmed(booking_id)
+        except Exception:
+            logger.warning("reminder_confirm_store_failed", exc_info=True)
+            await self.wa.send_text(user_phone, VISIT_CONFIRM_FALLBACK_TEXT)
+            return
+
+        await self.wa.send_text(
+            user_phone,
+            VISIT_CONFIRM_OK_TEXT
+            if result in ("confirmed", "already_confirmed")
+            else VISIT_CONFIRM_INACTIVE_TEXT,
+        )
+
+    async def _record_visit_confirmation(
+        self, user_phone: str, booking_id: str
+    ) -> None:
+        try:
+            result = await google_services.mark_booking_visit_confirmed(booking_id)
+        except Exception:
+            logger.warning("reminder_confirm_store_failed", exc_info=True)
+            return
+
+        if result not in ("confirmed", "already_confirmed"):
+            try:
+                await self.wa.send_text(user_phone, VISIT_CONFIRM_INACTIVE_TEXT)
+            except Exception:
+                logger.warning(
+                    "reminder_confirm_correction_send_failed", exc_info=True
+                )
 
     async def _handle_start_reschedule(
         self, user_phone: str, patient_name: str, booking_id: str
@@ -1262,7 +1368,11 @@ class ClinicBookingEngine:
         )
 
     async def _handle_cancel_and_backfill(
-        self, user_phone: str, patient_name: str, booking_id: str = ""
+        self,
+        user_phone: str,
+        patient_name: str,
+        booking_id: str = "",
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         booking = (
             self.gws.get_booking_by_id(booking_id)
@@ -1280,7 +1390,6 @@ class ClinicBookingEngine:
             return
 
         self.gws.cancel_calendar_event(booking["calendar_event_id"])
-        self.gws.mark_booking_cancelled(booking["_row_idx"])
         self.sessions.reset_session(user_phone)
 
         pretty_d = _format_pretty_date(booking["appointment_date"])
@@ -1296,6 +1405,13 @@ class ClinicBookingEngine:
             buttons=[
                 ("menu_book", "Book New Day"),
             ],
+        )
+
+        # Post-reply Bookings write never delays the cancellation confirmation.
+        await self._run_after_reply(
+            background_tasks,
+            self.gws.mark_booking_cancelled,
+            booking["_row_idx"],
         )
 
         await self._broadcast_waitlist_for_freed_booking(booking, exclude_phone=user_phone)
@@ -1387,7 +1503,11 @@ class ClinicBookingEngine:
                 )
 
     async def _handle_claim_waitlist(
-        self, user_phone: str, patient_name: str, session: dict[str, Any]
+        self,
+        user_phone: str,
+        patient_name: str,
+        session: dict[str, Any],
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         offered_slots = session["offered_slots"]
         if not offered_slots:
@@ -1466,9 +1586,6 @@ class ClinicBookingEngine:
 
             if wl_row_idx:
                 self.gws.update_waitlist_status(wl_row_idx, status="CLAIMED", offered_slot=slot)
-            self.gws.expire_competing_waitlist_offers(
-                start_iso=slot["start_iso"], winning_row_idx=wl_row_idx
-            )
             self.sessions.reset_session(user_phone)
 
         pretty_d = _format_pretty_date(slot["date"])
@@ -1488,6 +1605,14 @@ class ClinicBookingEngine:
                 service=service,
                 booking_id=new_bid,
             ),
+        )
+
+        # Post-reply waitlist write never delays the recovered booking card.
+        await self._run_after_reply(
+            background_tasks,
+            self.gws.expire_competing_waitlist_offers,
+            start_iso=slot["start_iso"],
+            winning_row_idx=wl_row_idx,
         )
 
     # =========================================================================

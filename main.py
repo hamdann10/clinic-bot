@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -8,6 +9,7 @@ from typing import Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 
+import whatsapp_client
 from booking_engine import ClinicBookingEngine
 from config import get_settings
 from scheduler import ClinicReminderScheduler
@@ -28,9 +30,15 @@ scheduler = ClinicReminderScheduler(gws=engine.gws, wa=engine.wa, sessions=engin
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = asyncio.create_task(scheduler.start_loop())
-    yield
-    scheduler.stop()
-    task.cancel()
+    try:
+        yield
+    finally:
+        scheduler.stop()
+        task.cancel()
+        try:
+            await whatsapp_client.close_client()
+        except Exception:
+            logger.warning("whatsapp_client_close_failed", exc_info=True)
 
 
 def _docs_urls(env: str) -> dict[str, Any]:
@@ -177,6 +185,25 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return extracted
 
 
+async def _process_message_with_post_reply_tasks(
+    item: dict[str, Any],
+    post_reply_tasks: BackgroundTasks,
+) -> None:
+    """Runs the router, then flushes the slow Sheets writes it queued."""
+    try:
+        outcome = engine.process_incoming_message(
+            user_phone=item["user_phone"],
+            profile_name=item["profile_name"],
+            message_id=item["message_id"],
+            message_text=item["message_text"],
+            background_tasks=post_reply_tasks,
+        )
+        if inspect.isawaitable(outcome):
+            await outcome
+    finally:
+        await post_reply_tasks()
+
+
 @app.post("/webhook/whatsapp")
 @app.post("/webhook/whatsapp-webhook")
 async def receive_whatsapp_webhook(
@@ -203,15 +230,19 @@ async def receive_whatsapp_webhook(
         if await _is_duplicate_message(item["message_id"]):
             logger.info("duplicate_webhook_suppressed")
             continue
+        if item.get("message_id"):
+            # Queued first so the native "typing..." bubble appears while the
+            # deterministic router and AI fallback are still working.
+            background_tasks.add_task(
+                whatsapp_client.send_typing_indicator, item["message_id"]
+            )
         if item.get("media_type") is not None:
             await engine.handle_media_entry(item)
             continue
         background_tasks.add_task(
-            engine.process_incoming_message,
-            user_phone=item["user_phone"],
-            profile_name=item["profile_name"],
-            message_id=item["message_id"],
-            message_text=item["message_text"],
+            _process_message_with_post_reply_tasks,
+            item,
+            BackgroundTasks(),
         )
 
     return {"status": "ok"}
