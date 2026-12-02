@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 
@@ -112,9 +112,9 @@ async def verify_whatsapp_webhook(
     raise HTTPException(status_code=403, detail="Invalid verify token")
 
 
-def _extract_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
-    """Extracts actionable user text, interactive button, and template quick-reply messages."""
-    extracted: list[dict[str, str]] = []
+def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extracts actionable user text, interactive button, template quick-reply, and media messages."""
+    extracted: list[dict[str, Any]] = []
 
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
@@ -134,6 +134,9 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
                 user_phone = msg.get("from", "")
                 message_id = msg.get("id", "")
                 text_body = ""
+                media_type: Optional[str] = None
+                is_voice = False
+                caption = ""
 
                 if msg_type == "text":
                     text_body = msg.get("text", {}).get("body", "").strip()
@@ -151,14 +154,24 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
                     payload_id = btn.get("payload", "")
                     btn_text = btn.get("text", "")
                     text_body = f"{btn_text} ({payload_id})".strip() if payload_id else btn_text.strip()
+                elif msg_type in ("audio", "image", "video", "document"):
+                    media_type = msg_type
+                    media_payload = msg.get(msg_type, {}) or {}
+                    if msg_type == "audio":
+                        is_voice = media_payload.get("voice") is True
+                    else:
+                        caption = str(media_payload.get("caption", "") or "")
 
-                if user_phone and text_body:
+                if user_phone and (text_body or media_type is not None):
                     extracted.append(
                         {
                             "user_phone": user_phone,
                             "profile_name": profile_name,
                             "message_id": message_id,
                             "message_text": text_body,
+                            "media_type": media_type,
+                            "is_voice": is_voice,
+                            "caption": caption,
                         }
                     )
     return extracted
@@ -189,6 +202,9 @@ async def receive_whatsapp_webhook(
     for item in messages:
         if await _is_duplicate_message(item["message_id"]):
             logger.info("duplicate_webhook_suppressed")
+            continue
+        if item.get("media_type") is not None:
+            await engine.handle_media_entry(item)
             continue
         background_tasks.add_task(
             engine.process_incoming_message,

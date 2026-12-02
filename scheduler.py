@@ -165,7 +165,6 @@ class ClinicReminderScheduler:
             f"📞 *Missed Calls Deflected:* {call_stats['unique_callers']} callers ({call_stats['total_calls']} calls)\n"
             f"🩺 *Follow-Ups Sent:* {gws_stats['followups_sent']}\n"
             f"⭐ *Google Review Links Sent:* {gws_stats['reviews_sent']}\n\n"
-            f"💰 *Est. Waitlist Revenue Saved:* ₹{gws_stats['recovered_value_inr']:,}\n"
             f"💵 *Total Pipeline Booked:* ₹{gws_stats['total_booked_value_inr']:,}\n\n"
             "_Automated by your 24/7 WhatsApp Front Desk_"
         )

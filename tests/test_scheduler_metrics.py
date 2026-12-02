@@ -80,3 +80,24 @@ async def test_weekly_roi_digest_reads_normalized_confirmed_bookings(
     roi_engine.wa.send_text.assert_awaited_once()
     sent_text = roi_engine.wa.send_text.await_args.args[1]
     assert "7" in sent_text
+
+
+async def test_weekly_roi_digest_omits_money_recovered_line(
+    roi_engine, mock_gs, mock_wa, monkeypatch
+):
+    mock_gs.get_weekly_roi_metrics.return_value = {
+        "confirmed_bookings": 3,
+        "waitlist_recovered_count": 1,
+        "followups_sent": 2,
+        "reviews_sent": 4,
+        "recovered_value_inr": 5000,
+        "total_booked_value_inr": 9000,
+    }
+    monkeypatch.setattr(scheduler.settings, "DOCTOR_PHONE", "919876543210")
+
+    await roi_engine.send_weekly_roi_digest()
+
+    sent_text = roi_engine.wa.send_text.await_args.args[1]
+    assert "Est. Waitlist Revenue Saved" not in sent_text
+    assert "recovered_value_inr" not in sent_text
+    assert "Total Pipeline Booked" in sent_text

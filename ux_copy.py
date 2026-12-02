@@ -30,6 +30,7 @@ ID_EXP_TREATMENT = "exp_treatment"
 ID_REM_CONFIRM_PREFIX = "rem_confirm_"
 
 FOOTER_LINE = "Plans change? Just message us here anytime to update your visit."
+BOOKING_CONFIRMED_HEADER = "✅ *BOOKING CONFIRMED*"
 
 _FIRST_NAME_PATTERN = re.compile(
     r"^[A-Za-z\u0d00-\u0d7f][A-Za-z\u0d00-\u0d7f.'-]{0,19}$"

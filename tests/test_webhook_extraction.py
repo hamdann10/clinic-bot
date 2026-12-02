@@ -23,6 +23,9 @@ def test_plain_text_extracts_phone_text_id_and_profile(main_module):
             "profile_name": "Test User",
             "message_id": "wamid.text.1",
             "message_text": "Hello clinic",
+            "media_type": None,
+            "is_voice": False,
+            "caption": "",
         }
     ]
 
@@ -78,7 +81,7 @@ def test_malformed_or_empty_body_is_safe(main_module):
     assert main_module._extract_messages({"entry": [{"changes": [{"value": {}}]}]}) == []
 
 
-def test_non_text_image_message_is_ignored(main_module):
+def test_non_text_image_message_is_now_extracted(main_module):
     payload = make_webhook_payload(
         msg={
             "id": "wamid.image.1",
@@ -88,4 +91,8 @@ def test_non_text_image_message_is_ignored(main_module):
         }
     )
 
-    assert main_module._extract_messages(payload) == []
+    messages = main_module._extract_messages(payload)
+
+    assert len(messages) == 1
+    assert messages[0]["media_type"] == "image"
+    assert messages[0]["caption"] == ""

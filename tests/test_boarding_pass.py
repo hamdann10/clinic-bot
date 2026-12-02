@@ -74,6 +74,15 @@ async def test_fresh_booking_confirmation_is_plain_text(engine, monkeypatch):
     assert engine.wa.send_text.await_count == 1
 
 
+async def test_card_opens_with_booking_confirmed_header(engine, monkeypatch):
+    await _book(engine, monkeypatch)
+    card = _card(engine)
+
+    lines = card.splitlines()
+    assert lines[0] == "✅ *BOOKING CONFIRMED*"
+    assert lines[1] == "See you soon, *Test*!"
+
+
 async def test_card_keeps_booking_facts(engine, monkeypatch):
     await _book(engine, monkeypatch, service="Hair Transplant Consultation")
     card = _card(engine)

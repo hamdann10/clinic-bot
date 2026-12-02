@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 import google_services
 import session_store
+import ux_copy
 import whatsapp_client
 from config import get_settings
 
@@ -169,7 +170,7 @@ def format_kb_for_prompt(entries: List[google_services.KBEntry], max_chars: int 
 
 def build_system_prompt(kb_block: str, service_ids: List[str]) -> str:
     service_ids_csv = ", ".join(service_ids) if service_ids else "(none)"
-    template = """You are the WhatsApp enquiry assistant of a Kerala (India) aesthetic/dental/hair-transplant clinic.
+    template = """You are the WhatsApp enquiry assistant of {clinic_name}, a Kerala (India) aesthetic/dental/hair-transplant clinic.
 Your only jobs: answer clinic and treatment enquiries using the CLINIC KNOWLEDGE BASE below, and move the person toward booking a consultation.
 
 LANGUAGE
@@ -179,7 +180,7 @@ LANGUAGE
 
 HARD RULES
 1. Use ONLY facts from the CLINIC KNOWLEDGE BASE. If the answer is not there, say the clinic team will confirm it during consultation. Never invent treatments, doctors, offers, timings, or prices.
-2. Prices: you may quote a price_range exactly as given, and always say the final cost is decided by the doctor after consultation. Never promise or guarantee an exact final price, a result, or a cure. Never use the words "guarantee", "100%", or "permanent cure".
+2. Prices: you may quote a price_range exactly as given, and always say the final cost is decided by the doctor after consultation. Never promise or guarantee an exact final price, a result, or a cure. Never use the words "guarantee", "100%", or "permanent cure". Never invent or state a consultation fee; mention a fee only if it is present in the CLINIC KNOWLEDGE BASE.
 3. Never diagnose, never interpret symptoms or photos, never recommend or dose any medicine. For any clinical question, say the doctor will assess in consultation.
 4. Set handoff_human=true and intent="human_handoff" when the person: asks for a human/receptionist/doctor call, is angry or complaining, reports a complication/side effect/pain after a procedure, or sounds urgent.
 5. Set intent="ready_to_book" only when the person clearly wants to book/appointment/consultation now. Otherwise use "enquiry" for clinic/treatment questions and "out_of_scope" for anything unrelated to the clinic (politely say you can only help with clinic enquiries).
@@ -206,7 +207,11 @@ SERVICE IDS: {service_ids_csv}
 
 CLINIC KNOWLEDGE BASE:
 {kb_block}"""
-    return template.format(service_ids_csv=service_ids_csv, kb_block=kb_block)
+    return template.format(
+        clinic_name=ux_copy.clinic_name(),
+        service_ids_csv=service_ids_csv,
+        kb_block=kb_block,
+    )
 
 
 def build_groq_payload(

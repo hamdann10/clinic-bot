@@ -8,6 +8,7 @@ import pytest
 import ai_enquiry
 import google_services
 import session_store
+import ux_copy
 import whatsapp_client
 from ai_enquiry import AIReply, build_system_prompt
 
@@ -146,6 +147,28 @@ def test_prompt_examples_have_no_malayalam_script_or_repeated_particle():
 
     assert re.search(r"[\u0d00-\u0d7f]", prompt) is None
     assert "kondu kondu" not in prompt.lower()
+
+
+def test_prompt_uses_configured_clinic_display_name(monkeypatch):
+    monkeypatch.setattr(ux_copy.settings, "clinic_display_name", "Bright Smile")
+
+    prompt = build_system_prompt("KB-LINE", ["svc_general"])
+
+    assert "assistant of Bright Smile, a Kerala" in prompt
+
+
+def test_prompt_falls_back_to_generic_clinic_name(monkeypatch):
+    monkeypatch.setattr(ux_copy.settings, "clinic_display_name", "")
+
+    prompt = build_system_prompt("KB-LINE", ["svc_general"])
+
+    assert "assistant of our clinic, a Kerala" in prompt
+
+
+def test_prompt_forbids_inventing_consultation_fee():
+    prompt = build_system_prompt("KB-LINE", ["svc_general"])
+
+    assert "Never invent or state a consultation fee" in prompt
 
 
 def test_prompt_keeps_hard_rules_services_and_kb():

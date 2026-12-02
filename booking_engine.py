@@ -10,6 +10,7 @@ import httpx
 import ai_enquiry
 import express_booking
 import google_services
+import media_intake
 import nudge
 import session_store
 import ux_copy
@@ -108,6 +109,7 @@ class ClinicBookingEngine:
     ) -> str:
         """Builds the plain-text boarding-pass card (no buttons, no cancel prompts)."""
         lines = [
+            ux_copy.BOOKING_CONFIRMED_HEADER,
             intro,
             "",
             f"🗓️ *{pretty_date} at {display_time}*",
@@ -551,6 +553,48 @@ class ClinicBookingEngine:
 
         # 6. Default: Receptionist Day-First Greeting
         await self._send_day_first_greeting(user_phone, effective_name)
+
+    async def handle_media_entry(self, msg: dict[str, Any]) -> None:
+        """Routes an extracted audio/image/video/document message to media intake."""
+        user_phone = str(msg.get("user_phone", "") or "").strip()
+        if not user_phone:
+            return
+
+        doctor_phone = str(getattr(settings, "DOCTOR_PHONE", "") or "").strip()
+        if doctor_phone:
+            sender_digits = re.sub(r"\D", "", user_phone)
+            doctor_digits = re.sub(r"\D", "", doctor_phone)
+            if sender_digits and sender_digits == doctor_digits:
+                return
+
+        caption = str(msg.get("caption", "") or "").strip()
+        if caption and any(kw in caption.lower() for kw in EMERGENCY_KEYWORDS):
+            self.sessions.reset_session(user_phone)
+            emergency_text = (
+                "🚨 *Urgent Medical Alert*\n\n"
+                "Please do not wait for an online slot if you have severe bleeding, trauma, chest pain, or breathing trouble.\n\n"
+                f"• *Call Clinic Desk Now:* {settings.CLINIC_EMERGENCY_PHONE}\n"
+                "• *Or visit the nearest Hospital Emergency Room immediately.*"
+            )
+            try:
+                await self.wa.send_ai_buttons(
+                    user_phone,
+                    emergency_text,
+                    [{"id": "ai_human", "title": ux_copy.TITLE_CALLBACK}],
+                )
+            except Exception:
+                logger.warning("media_emergency_button_send_failed", exc_info=True)
+                await self.wa.send_text(user_phone, emergency_text)
+            return
+
+        await media_intake.handle_media_message(
+            phone=user_phone,
+            whatsapp_name=str(msg.get("profile_name", "") or ""),
+            media_type=str(msg.get("media_type", "") or ""),
+            is_voice=bool(msg.get("is_voice", False)),
+            caption=caption,
+            message_id=msg.get("message_id"),
+        )
 
     # =========================================================================
     # RECEPTIONIST 2-TAP FLOW

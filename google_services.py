@@ -1036,7 +1036,11 @@ def _upsert_lead_sync(
     suggested_service: str = "",
     language: str = "",
     status: str = "New Enquiry",
+    *,
+    concern_mode: str = "replace",
 ) -> str:
+    if concern_mode not in ("replace", "append"):
+        raise ValueError("invalid_concern_mode")
     if status not in LEAD_STATUSES:
         raise ValueError("invalid_status")
 
@@ -1083,10 +1087,24 @@ def _upsert_lead_sync(
 
         merged = list(current)
         merged[0] = normalized_phone
-        new_values = [whatsapp_name, concern_summary, suggested_service, language]
-        for offset, new_value in enumerate(new_values, start=1):
+        for offset, new_value in (
+            (1, whatsapp_name),
+            (3, suggested_service),
+            (4, language),
+        ):
             if str(new_value).strip():
                 merged[offset] = new_value
+
+        note = str(concern_summary or "").strip()
+        if concern_mode == "append":
+            existing_concern = str(merged[2] or "").strip()
+            if note:
+                if not existing_concern:
+                    merged[2] = note
+                elif not existing_concern.endswith(note):
+                    merged[2] = (existing_concern + " | " + note)[-250:]
+        elif str(concern_summary).strip():
+            merged[2] = concern_summary
 
         old_status = str(current[5]).strip() if len(current) > 5 else ""
         if LEAD_STATUS_RANK.get(old_status, 0) > LEAD_STATUS_RANK.get(status, 0):
@@ -1139,7 +1157,11 @@ async def upsert_lead(
     suggested_service: str = "",
     language: str = "",
     status: str = "New Enquiry",
+    *,
+    concern_mode: str = "replace",
 ) -> None:
+    if concern_mode not in ("replace", "append"):
+        raise ValueError("invalid_concern_mode")
     if status not in LEAD_STATUSES:
         raise ValueError("invalid_status")
     await asyncio.to_thread(
@@ -1150,6 +1172,7 @@ async def upsert_lead(
         suggested_service,
         language,
         status,
+        concern_mode=concern_mode,
     )
 
 

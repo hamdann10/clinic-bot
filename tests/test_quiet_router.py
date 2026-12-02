@@ -33,6 +33,7 @@ def _services():
 
 async def test_turn_one_greeting_is_two_buttons_and_exact_body(engine, monkeypatch):
     monkeypatch.setattr(ai_enquiry, "handle_free_text", AsyncMock(return_value=False))
+    monkeypatch.setattr(ux_copy.settings, "clinic_display_name", "")
     engine.gws.get_active_booking_for_user.return_value = None
 
     await _send(engine, "hi", name="Hamdan N")
