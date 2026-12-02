@@ -9,7 +9,17 @@ from typing import Any, List, Optional
 from config import get_settings
 
 settings = get_settings()
-DB_PATH = Path(__file__).parent / "clinic_sessions.db"
+
+
+def _resolve_db_path(raw_path: str) -> Path:
+    """Resolves SESSION_DB_PATH, keeping legacy relative paths next to this module."""
+    path = Path(str(raw_path or "clinic_sessions.db")).expanduser()
+    if not path.is_absolute():
+        return Path(__file__).parent / path
+    return path
+
+
+DB_PATH = _resolve_db_path(settings.SESSION_DB_PATH)
 
 AI_HISTORY_MAX_MESSAGES = 6
 AI_HISTORY_MAX_CONTENT_CHARS = 500
@@ -50,6 +60,7 @@ class LocalSessionStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")

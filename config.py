@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "production"
     TIMEZONE: str = "Asia/Kolkata"
     LOG_LEVEL: str = "INFO"
+    SESSION_DB_PATH: str = "clinic_sessions.db"
 
     # Meta WhatsApp Cloud API
     WHATSAPP_VERIFY_TOKEN: str = "clinic_secret_2026"
@@ -33,6 +34,7 @@ class Settings(BaseSettings):
 
     # Google Services
     GOOGLE_SERVICE_ACCOUNT_FILE: str = "service_account.json"
+    GOOGLE_SERVICE_ACCOUNT_JSON: str = ""
     GOOGLE_SPREADSHEET_ID: str
     GOOGLE_CALENDAR_ID: str
 

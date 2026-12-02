@@ -161,16 +161,28 @@ def _normalize_phone(raw_phone: str) -> str:
     return digits
 
 
+def _load_service_account_credentials() -> Credentials:
+    """Loads service-account creds from env JSON first, then the legacy file path."""
+    raw_json = str(
+        getattr(settings, "GOOGLE_SERVICE_ACCOUNT_JSON", "") or ""
+    ).strip()
+    if raw_json:
+        info = json.loads(raw_json)
+        return Credentials.from_service_account_info(info, scopes=SCOPES)
+
+    creds_path = (
+        getattr(settings, "GOOGLE_SERVICE_ACCOUNT_FILE", None)
+        or getattr(settings, "GOOGLE_CREDENTIALS_FILE", None)
+        or "service_account.json"
+    )
+    return Credentials.from_service_account_file(creds_path, scopes=SCOPES)
+
+
 class GoogleWorkspaceClient:
     """Handles all Google Sheets (CRM/DB) and Google Calendar (Source of Truth) operations."""
 
     def __init__(self) -> None:
-        creds_path = (
-            getattr(settings, "GOOGLE_SERVICE_ACCOUNT_FILE", None)
-            or getattr(settings, "GOOGLE_CREDENTIALS_FILE", None)
-            or "service_account.json"
-        )
-        creds = Credentials.from_service_account_file(creds_path, scopes=SCOPES)
+        creds = _load_service_account_credentials()
         self.gc = gspread.authorize(creds)
         _mount_retry_adapter(self.gc)
         self.calendar = build("calendar", "v3", credentials=creds, cache_discovery=False)

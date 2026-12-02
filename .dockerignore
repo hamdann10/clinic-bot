@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+venv/
+clinic_sessions.db*
+*.json
+**/*.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.git/
+.gitignore
+tests/
+requirements-dev.txt
+.last_roi_digest_date
