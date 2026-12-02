@@ -180,10 +180,34 @@ def test_prompt_keeps_hard_rules_services_and_kb():
     assert "KB-LINE" in prompt
 
 
+def test_prompt_includes_active_booking_context():
+    prompt = build_system_prompt(
+        "KB-LINE",
+        ["svc_general"],
+        active_booking={
+            "service": "General Consultation",
+            "date": "Thu, 03 Dec",
+            "time": "10:00 AM",
+            "ref": "BK-123",
+        },
+    )
+
+    assert "ACTIVE BOOKING" in prompt
+    assert "General Consultation on Thu, 03 Dec at 10:00 AM" in prompt
+    assert "(Ref: BK-123)" in prompt
+
+
+def test_prompt_forbids_reception_team_phrasing():
+    prompt = build_system_prompt("KB-LINE", ["svc_general"])
+
+    assert 'Never use the phrase "reception team"' in prompt
+    assert 'say "our clinic team" instead' in prompt
+
+
 def test_prompt_is_under_size_limit_with_6000_char_kb():
     # The KB block itself is capped at 6000 chars by format_kb_for_prompt, so
-    # the full prompt (template + KB) must stay comfortably under 10k.
+    # the full prompt (template + KB) must stay comfortably under 10.5k.
     prompt = build_system_prompt("K" * 6000, ["svc_general"])
 
     assert prompt.count("K" * 6000) == 1
-    assert len(prompt) < 10000
+    assert len(prompt) < 10500

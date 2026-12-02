@@ -519,8 +519,39 @@ class ClinicBookingEngine:
             await self._handle_claim_waitlist(user_phone, effective_name, session)
             return
 
-        if lower in ("cancel", "cancel booking", "cancel appointment"):
-            await self._handle_ask_cancel_confirmation(user_phone, effective_name)
+        if ux_copy.is_greeting(raw):
+            try:
+                greeting_booking = self.gws.get_active_booking_for_user(
+                    user_phone=user_phone
+                )
+            except Exception:
+                greeting_booking = None
+                logger.warning("greeting_booking_lookup_failed", exc_info=True)
+            if isinstance(greeting_booking, dict) and greeting_booking.get("booking_id"):
+                await self._send_booking_aware_greeting(
+                    user_phone, effective_name, greeting_booking
+                )
+                return
+            await self._send_day_first_greeting(user_phone, effective_name)
+            return
+
+        if ux_copy.matches_cancel_intent(raw):
+            try:
+                active_booking = self.gws.get_active_booking_for_user(
+                    user_phone=user_phone
+                )
+            except Exception:
+                active_booking = None
+                logger.warning("cancel_intent_lookup_failed", exc_info=True)
+            booking_id = (
+                active_booking["booking_id"]
+                if isinstance(active_booking, dict)
+                and active_booking.get("booking_id")
+                else ""
+            )
+            await self._handle_ask_cancel_confirmation(
+                user_phone, effective_name, booking_id=booking_id
+            )
             return
 
         if ux_copy.matches_update_intent(raw):
@@ -529,7 +560,7 @@ class ClinicBookingEngine:
             except Exception:
                 active_booking = None
                 logger.warning("update_intent_lookup_failed", exc_info=True)
-            if active_booking:
+            if isinstance(active_booking, dict) and active_booking.get("booking_id"):
                 await self._handle_start_reschedule(
                     user_phone,
                     effective_name,
@@ -615,6 +646,28 @@ class ClinicBookingEngine:
             user_phone, patient_name, force_new_booking=True
         )
         return False
+
+    async def _send_booking_aware_greeting(
+        self, user_phone: str, patient_name: str, booking: dict[str, Any]
+    ) -> None:
+        pretty_d = _format_pretty_date(booking["appointment_date"])
+        start_dt = datetime.fromisoformat(booking["start_iso"]).astimezone(settings.tz)
+        display_t = start_dt.strftime("%I:%M %p").lstrip("0")
+        first = ux_copy.first_name(patient_name) or "there"
+        bid = booking["booking_id"]
+        body = (
+            f"Hi {first}! 👋 You're booked for *{booking['service']}* on "
+            f"*{pretty_d}* at *{display_t}* (_Ref: {bid}_). How can I help you today?"
+        )
+        await self.wa.send_interactive_buttons(
+            to_phone=user_phone,
+            header_text="Your Appointment",
+            body_text=body,
+            buttons=[
+                (f"resched_start_{bid}", ux_copy.TITLE_RESCHEDULE),
+                (f"cancel_ask_{bid}", ux_copy.TITLE_CANCEL),
+            ],
+        )
 
     async def _send_day_first_greeting(
         self,

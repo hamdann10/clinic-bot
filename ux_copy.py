@@ -44,6 +44,17 @@ UPDATE_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+CANCEL_INTENT_RE = re.compile(
+    r"\b(cancel|cancle|canel|cansel|cancell)\w*\b"
+    r"|\b(call\s*off|drop)\s+(my\s+|the\s+)?(appointment|booking|visit)\b",
+    re.IGNORECASE,
+)
+
+GREETING_RE = re.compile(
+    r"^(hi+|hello+|hey+|hai+|helo|hlo|vanakkam|namaskaram|namaste)[\s!.?]*$",
+    re.IGNORECASE,
+)
+
 
 def first_name(whatsapp_name: str) -> str:
     """Returns the first usable name token, or "" when none is safe to show."""
@@ -166,3 +177,11 @@ def assert_reply_buttons(buttons: List[Dict[str, str]]) -> None:
 
 def matches_update_intent(text: str) -> bool:
     return bool(UPDATE_INTENT_RE.search(str(text or "")))
+
+
+def matches_cancel_intent(text: str) -> bool:
+    return bool(CANCEL_INTENT_RE.search(str(text or "")))
+
+
+def is_greeting(text: str) -> bool:
+    return bool(GREETING_RE.match(str(text or "").strip()))

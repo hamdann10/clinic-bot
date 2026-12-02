@@ -69,8 +69,10 @@ async def test_active_booking_greeting_uses_first_name(engine):
 
     await _send(engine, "hi", name="Hamdan N")
 
-    header = engine.wa.send_interactive_buttons.await_args.kwargs["header_text"]
-    assert header == "Hi Hamdan! 👋"
+    kwargs = engine.wa.send_interactive_buttons.await_args.kwargs
+    assert kwargs["body_text"].startswith("Hi Hamdan!")
+    assert "Hamdan N" not in kwargs["body_text"]
+    assert [title for _, title in kwargs["buttons"]] == ["Reschedule", "Cancel"]
 
 
 async def test_emoji_only_name_greets_without_name(engine):

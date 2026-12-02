@@ -185,6 +185,80 @@ async def test_no_talk_to_reception_anywhere(engine, monkeypatch):
         assert "Talk to Reception" not in str(call)
 
 
+async def test_greeting_with_active_booking_sends_summary_and_two_buttons(engine, monkeypatch):
+    ai = AsyncMock(return_value=True)
+    monkeypatch.setattr(ai_enquiry, "handle_free_text", ai)
+    monkeypatch.setattr(
+        booking_engine, "_format_pretty_date", lambda _value: "Thu, 03 Dec"
+    )
+    engine.gws.get_active_booking_for_user.return_value = {
+        "booking_id": "BK-123",
+        "appointment_date": "2026-12-03",
+        "start_iso": "2026-12-03T10:00:00+05:30",
+        "service": "General Consultation",
+    }
+
+    await _send(engine, "hi", name="Hamdan N")
+
+    ai.assert_not_awaited()
+    engine.wa.send_ai_buttons.assert_not_awaited()
+    kwargs = engine.wa.send_interactive_buttons.await_args.kwargs
+    assert kwargs["body_text"] == (
+        "Hi Hamdan! 👋 You're booked for *General Consultation* on "
+        "*Thu, 03 Dec* at *10:00 AM* (_Ref: BK-123_). How can I help you today?"
+    )
+    assert kwargs["buttons"] == [
+        ("resched_start_BK-123", "Reschedule"),
+        ("cancel_ask_BK-123", "Cancel"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "cancel",
+        "cancle",
+        "cancel the appointment",
+        "cancel my booking",
+        "cancel visit",
+    ],
+)
+async def test_typed_cancel_phrases_route_to_cancel_handler(
+    engine, monkeypatch, phrase
+):
+    cancel = AsyncMock()
+    ai = AsyncMock(return_value=True)
+    monkeypatch.setattr(engine, "_handle_ask_cancel_confirmation", cancel)
+    monkeypatch.setattr(ai_enquiry, "handle_free_text", ai)
+    engine.gws.get_active_booking_for_user.return_value = {"booking_id": "BK-OLD"}
+
+    await _send(engine, phrase)
+
+    cancel.assert_awaited_once()
+    assert cancel.await_args.kwargs["booking_id"] == "BK-OLD"
+    ai.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    ["reschedule", "change my appointment", "move my booking"],
+)
+async def test_typed_reschedule_phrases_route_to_reschedule_handler(
+    engine, monkeypatch, phrase
+):
+    reschedule = AsyncMock()
+    ai = AsyncMock(return_value=True)
+    monkeypatch.setattr(engine, "_handle_start_reschedule", reschedule)
+    monkeypatch.setattr(ai_enquiry, "handle_free_text", ai)
+    engine.gws.get_active_booking_for_user.return_value = {"booking_id": "BK-OLD"}
+
+    await _send(engine, phrase)
+
+    reschedule.assert_awaited_once()
+    assert reschedule.await_args.args[2] == "BK-OLD"
+    ai.assert_not_awaited()
+
+
 async def test_update_intent_routes_booked_patient_to_reschedule(engine, monkeypatch):
     handler = AsyncMock()
     monkeypatch.setattr(engine, "_handle_start_reschedule", handler)
