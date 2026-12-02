@@ -152,6 +152,13 @@ def build_greeting_body(whatsapp_name: str) -> str:
     )
 
 
+def build_cancel_prompt_body(service: str, pretty_date: str, display_time: str) -> str:
+    return (
+        f"Would you like to move your *{service}* visit "
+        f"(*{pretty_date} at {display_time}*) to another time, or cancel it?"
+    )
+
+
 def greeting_buttons() -> List[Dict[str, str]]:
     return [
         {"id": ID_EXPRESS_BOOK, "title": TITLE_BOOK},

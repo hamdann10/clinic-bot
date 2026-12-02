@@ -186,7 +186,7 @@ async def test_reminder_reschedule_id_reaches_existing_handler(engine, monkeypat
     handler = AsyncMock()
     monkeypatch.setattr(engine, "_handle_start_reschedule", handler)
 
-    await _send(engine, "Reschedule (resched_start_BK-ABC123)")
+    await _send(engine, "Reschedule Instead (resched_start_BK-ABC123)")
 
     handler.assert_awaited_once()
     assert handler.await_args.args[2] == "BK-ABC123"
@@ -209,15 +209,22 @@ async def test_reminder_cancel_chain_reaches_backfill(engine, monkeypatch):
         "start_iso": "2026-12-03T10:00:00+05:30",
         "service": "General Consultation",
     }
+    monkeypatch.setattr(
+        booking_engine, "_format_pretty_date", lambda _value: "Thu, 03 Dec"
+    )
     backfill = AsyncMock()
     monkeypatch.setattr(engine, "_handle_cancel_and_backfill", backfill)
 
     await _send(engine, "Cancel (cancel_BK-ABC123)", mid="wamid.rem.cancel.1")
 
     prompt = engine.wa.send_interactive_buttons.await_args.kwargs
-    assert [b[0] for b in prompt["buttons"]] == [
-        "cancel_confirm_BK-ABC123",
-        "cancel_keep",
+    assert prompt["body_text"] == (
+        "Would you like to move your *General Consultation* visit "
+        "(*Thu, 03 Dec at 10:00 AM*) to another time, or cancel it?"
+    )
+    assert prompt["buttons"] == [
+        ("resched_start_BK-ABC123", "Reschedule Instead"),
+        ("cancel_confirm_BK-ABC123", "Yes, Cancel It"),
     ]
 
     await _send(

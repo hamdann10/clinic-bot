@@ -1189,13 +1189,12 @@ class ClinicBookingEngine:
         await self.wa.send_interactive_buttons(
             to_phone=user_phone,
             header_text="Confirm Cancellation",
-            body_text=(
-                f"Are you sure you want to cancel your *{booking['service']}* visit on "
-                f"*{pretty_d} at {display_t}*?"
+            body_text=ux_copy.build_cancel_prompt_body(
+                booking["service"], pretty_d, display_t
             ),
             buttons=[
+                (f"resched_start_{bid}", "Reschedule Instead"),
                 (f"cancel_confirm_{bid}", "Yes, Cancel It"),
-                ("cancel_keep", "No, Keep Visit"),
             ],
         )
 
