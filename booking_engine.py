@@ -11,6 +11,7 @@ from fastapi import BackgroundTasks
 
 import ai_enquiry
 import express_booking
+import flow_endpoint
 import google_services
 import media_intake
 import nudge
@@ -634,6 +635,126 @@ class ClinicBookingEngine:
 
         # 6. Default: Receptionist Day-First Greeting
         await self._send_day_first_greeting(user_phone, effective_name)
+
+    async def handle_flow_submission(
+        self,
+        *,
+        user_phone: str,
+        profile_name: str,
+        message_id: str,
+        flow_response: dict[str, Any],
+        background_tasks: Optional[BackgroundTasks] = None,
+    ) -> None:
+        """Routes a completed WhatsApp Flow (``nfm_reply``) into the slot lock.
+
+        The Flow payload is ``{service, date, time, reschedule_ref_id}``. It is
+        normalised into the existing offered-slot shape and handed to
+        ``_handle_confirm_slot`` so availability checks, the boarding pass and
+        the reschedule swap stay in one place.
+        """
+        session = self.sessions.get_session(user_phone)
+        if message_id and session["last_message_id"] == message_id:
+            return
+
+        effective_name = profile_name or session["patient_name"] or "Patient"
+        self.sessions.update_session(
+            user_phone,
+            patient_name=(
+                effective_name
+                if profile_name and session["patient_name"] != profile_name
+                else None
+            ),
+            last_message_id=message_id,
+        )
+        await self.wa.mark_as_read(message_id)
+
+        data = flow_response.get("data")
+        if not isinstance(data, dict):
+            data = flow_response if isinstance(flow_response, dict) else {}
+
+        service_raw = str(
+            data.get("service")
+            or data.get("service_id")
+            or session["pending_service"]
+            or ""
+        ).strip()
+        day = flow_endpoint.parse_flow_date(
+            data.get("date")
+            or data.get("selected_date")
+            or data.get("appointment_date")
+        )
+        start = flow_endpoint.parse_flow_time(
+            data.get("time") or data.get("slot") or data.get("start_time")
+        )
+        reschedule_ref_id = str(
+            data.get("reschedule_ref_id")
+            or data.get("reschedule_booking_id")
+            or session.get("reschedule_booking_id")
+            or ""
+        ).strip()
+
+        if day is None or start is None:
+            await self._send_day_first_greeting(
+                user_phone,
+                effective_name,
+                force_new_booking=True,
+                custom_intro=(
+                    "I couldn't read that date and time. Which day works best for you?"
+                ),
+            )
+            return
+
+        service_name = service_raw or "General Consultation"
+        duration_mins = session["pending_duration_mins"] or 30
+        try:
+            services = self._get_cached_services()
+        except Exception:
+            services = []
+        if isinstance(services, list):
+            for item in services:
+                if not isinstance(item, dict):
+                    continue
+                service_id = str(item.get("service_id", "")).strip().lower()
+                candidate_name = str(item.get("service_name", "")).strip()
+                if service_raw.lower() in (service_id, candidate_name.lower()):
+                    service_name = candidate_name or service_name
+                    try:
+                        duration_mins = int(
+                            item.get("duration_mins") or duration_mins or 30
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                    break
+
+        start_dt = datetime.combine(day, start, tzinfo=settings.tz)
+        end_dt = start_dt + timedelta(minutes=duration_mins)
+        slot = {
+            "date": day.isoformat(),
+            "start_time": start_dt.strftime("%H:%M"),
+            "end_time": end_dt.strftime("%H:%M"),
+            "display_time": start_dt.strftime("%I:%M %p").lstrip("0"),
+            "start_iso": start_dt.isoformat(),
+            "end_iso": end_dt.isoformat(),
+            "period": _classify_period(start_dt),
+        }
+
+        self.sessions.update_session(
+            user_phone,
+            state="AWAITING_SLOT_CHOICE",
+            pending_date=day.isoformat(),
+            pending_service=service_name,
+            pending_duration_mins=duration_mins,
+            reschedule_booking_id=reschedule_ref_id,
+            offered_slots=[slot],
+        )
+        updated_session = self.sessions.get_session(user_phone)
+        await self._handle_confirm_slot(
+            user_phone,
+            effective_name,
+            updated_session,
+            slot_idx=0,
+            background_tasks=background_tasks,
+        )
 
     async def handle_media_entry(self, msg: dict[str, Any]) -> None:
         """Routes an extracted audio/image/video/document message to media intake."""

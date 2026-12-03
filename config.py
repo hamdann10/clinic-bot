@@ -68,8 +68,15 @@ class Settings(BaseSettings):
     clinic_helpline: str = ""
     clinic_maps_url: str = ""
 
+    # Sprint 3 Milestone 4: native WhatsApp Flow ("Other Date & Time")
+    WHATSAPP_FLOW_ID: str = ""
+    WHATSAPP_FLOW_PRIVATE_KEY: str = ""
+    WHATSAPP_FLOW_MODE: str = "draft"
+
     # Production hardening
     META_APP_SECRET: str = ""
+    # Optional dedicated secret for the WhatsApp Flow endpoint (falls back to META_APP_SECRET).
+    APP_SECRET: str = ""
     ENV: str = "development"
     AI_RATE_LIMIT_MAX: int = Field(10, ge=1, le=1000)
     AI_RATE_LIMIT_WINDOW_SECONDS: int = Field(300, ge=1, le=86_400)

@@ -87,6 +87,7 @@ def mock_wa() -> MagicMock:
     wa.send_interactive_list = AsyncMock(return_value={})
     wa.send_template = AsyncMock(return_value={})
     wa.send_ai_buttons = AsyncMock(return_value={})
+    wa.send_flow = AsyncMock(return_value={})
     return wa
 
 

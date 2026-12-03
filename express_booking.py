@@ -274,13 +274,37 @@ async def send_express_screen(phone: str, whatsapp_name: str) -> bool:
 
 
 async def open_other_date_time(phone: str, whatsapp_name: str) -> None:
-    """Milestone 4 seam: today this only opens the existing date picker.
+    """Milestone 4 seam: opens the native WhatsApp Flow when configured.
 
-    Milestone 4 will change ONLY this function body (branching on a future
-    WhatsApp Flow flag) and will never touch booking_engine.py.
+    When ``WHATSAPP_FLOW_ID`` is blank the existing text date picker is used
+    unchanged, so local development and older deployments keep working.
     """
     router = _resolve_router()
     if router is None:
         return
+
     session = router.sessions.get_session(phone)
+    flow_id = str(getattr(settings, "WHATSAPP_FLOW_ID", "") or "").strip()
+    if flow_id:
+        service = session["pending_service"] or GENERAL_CONSULT_NAME
+        reschedule_ref_id = str(session.get("reschedule_booking_id") or "").strip()
+        try:
+            await router.wa.send_flow(
+                phone,
+                flow_id=flow_id,
+                body_text=f"Pick any open date and time for *{service}*.",
+                screen="AVAILABILITY",
+                data={
+                    "service": service,
+                    "date": "",
+                    "reschedule_ref_id": reschedule_ref_id,
+                },
+                header_text="Other Date & Time",
+                cta="Pick Slot",
+                mode=str(getattr(settings, "WHATSAPP_FLOW_MODE", "") or ""),
+            )
+            return
+        except Exception:
+            logger.warning("flow_card_send_failed", exc_info=True)
+
     await router._send_more_dates_list(phone, whatsapp_name, session)

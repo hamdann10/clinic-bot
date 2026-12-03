@@ -9,9 +9,11 @@ from typing import Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 
+import flow_endpoint
 import whatsapp_client
 from booking_engine import ClinicBookingEngine
 from config import get_settings
+from flow_crypto import FlowDecryptionError
 from scheduler import ClinicReminderScheduler
 
 settings = get_settings()
@@ -145,6 +147,7 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 media_type: Optional[str] = None
                 is_voice = False
                 caption = ""
+                flow_response: Optional[dict[str, Any]] = None
 
                 if msg_type == "text":
                     text_body = msg.get("text", {}).get("body", "").strip()
@@ -156,6 +159,19 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     elif interactive.get("type") == "list_reply":
                         lst = interactive.get("list_reply", {})
                         text_body = f"{lst.get('title', '')} ({lst.get('id', '')})".strip()
+                    elif interactive.get("type") == "nfm_reply":
+                        # WhatsApp Flow completion: response_json carries the
+                        # selected service/date/time as a JSON string.
+                        nfm = interactive.get("nfm_reply", {}) or {}
+                        raw_response = nfm.get("response_json", "")
+                        if isinstance(raw_response, dict):
+                            flow_response = raw_response
+                        else:
+                            try:
+                                parsed = json.loads(str(raw_response or "{}"))
+                            except Exception:
+                                parsed = {}
+                            flow_response = parsed if isinstance(parsed, dict) else {}
                 elif msg_type == "button":
                     # Handles quick-reply button taps on outbound Meta Template messages
                     btn = msg.get("button", {})
@@ -170,18 +186,21 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     else:
                         caption = str(media_payload.get("caption", "") or "")
 
-                if user_phone and (text_body or media_type is not None):
-                    extracted.append(
-                        {
-                            "user_phone": user_phone,
-                            "profile_name": profile_name,
-                            "message_id": message_id,
-                            "message_text": text_body,
-                            "media_type": media_type,
-                            "is_voice": is_voice,
-                            "caption": caption,
-                        }
-                    )
+                if user_phone and (
+                    text_body or media_type is not None or flow_response is not None
+                ):
+                    item = {
+                        "user_phone": user_phone,
+                        "profile_name": profile_name,
+                        "message_id": message_id,
+                        "message_text": text_body,
+                        "media_type": media_type,
+                        "is_voice": is_voice,
+                        "caption": caption,
+                    }
+                    if flow_response is not None:
+                        item["flow_response"] = flow_response
+                    extracted.append(item)
     return extracted
 
 
@@ -191,13 +210,22 @@ async def _process_message_with_post_reply_tasks(
 ) -> None:
     """Runs the router, then flushes the slow Sheets writes it queued."""
     try:
-        outcome = engine.process_incoming_message(
-            user_phone=item["user_phone"],
-            profile_name=item["profile_name"],
-            message_id=item["message_id"],
-            message_text=item["message_text"],
-            background_tasks=post_reply_tasks,
-        )
+        if item.get("flow_response") is not None:
+            outcome = engine.handle_flow_submission(
+                user_phone=item["user_phone"],
+                profile_name=item["profile_name"],
+                message_id=item["message_id"],
+                flow_response=item["flow_response"],
+                background_tasks=post_reply_tasks,
+            )
+        else:
+            outcome = engine.process_incoming_message(
+                user_phone=item["user_phone"],
+                profile_name=item["profile_name"],
+                message_id=item["message_id"],
+                message_text=item["message_text"],
+                background_tasks=post_reply_tasks,
+            )
         if inspect.isawaitable(outcome):
             await outcome
     finally:
@@ -246,6 +274,36 @@ async def receive_whatsapp_webhook(
         )
 
     return {"status": "ok"}
+
+
+@app.post("/webhook/whatsapp-flow")
+async def receive_whatsapp_flow(request: Request) -> Response:
+    """Handles encrypted WhatsApp Flow (data_exchange) requests."""
+    raw_body = await request.body()
+    app_secret = str(
+        getattr(settings, "APP_SECRET", "") or settings.META_APP_SECRET or ""
+    )
+    if not flow_endpoint.verify_flow_signature(
+        raw_body,
+        request.headers.get("X-Hub-Signature-256", ""),
+        app_secret,
+    ):
+        logger.warning("whatsapp_flow_signature_rejected")
+        raise HTTPException(status_code=403, detail="Invalid signature")
+
+    try:
+        encrypted_response = await flow_endpoint.handle_encrypted_request(
+            raw_body,
+            engine,
+            settings.WHATSAPP_FLOW_PRIVATE_KEY,
+        )
+    except FlowDecryptionError:
+        # 421 tells Meta to re-fetch the public key and retry.
+        logger.warning("whatsapp_flow_decrypt_failed")
+        raise HTTPException(status_code=421, detail="Cannot decrypt flow request")
+
+    return Response(content=encrypted_response, media_type="text/plain")
+
 
 @app.post("/webhook/missed-call")
 async def receive_missed_call_webhook(

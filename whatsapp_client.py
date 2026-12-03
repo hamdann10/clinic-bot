@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import uuid
 from typing import Any, Optional
 import httpx
 
@@ -202,6 +203,61 @@ class WhatsAppClient:
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
             "to": to_phone.strip(),
+            "type": "interactive",
+            "interactive": interactive,
+        }
+        return await self._post(payload)
+
+    async def send_flow(
+        self,
+        to_phone: str,
+        flow_id: str = "",
+        body_text: str = "Choose a date and time",
+        *,
+        flow_token: str = "",
+        screen: str = "AVAILABILITY",
+        data: Optional[dict[str, Any]] = None,
+        header_text: Optional[str] = None,
+        footer_text: Optional[str] = None,
+        cta: str = "Book Now",
+        mode: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Sends a native WhatsApp Flow card (data_exchange, Flow v3)."""
+        resolved_flow_id = str(flow_id or settings.WHATSAPP_FLOW_ID or "").strip()
+        if not resolved_flow_id:
+            raise ValueError("missing_flow_id")
+
+        parameters: dict[str, Any] = {
+            "flow_message_version": "3",
+            "flow_token": str(flow_token or uuid.uuid4().hex),
+            "flow_id": resolved_flow_id,
+            "flow_cta": str(cta or "Book Now")[:20],
+            "flow_action": "data_exchange",
+            "flow_action_payload": {
+                "screen": str(screen or "AVAILABILITY"),
+                "data": dict(data or {}),
+            },
+        }
+        flow_mode = str(
+            mode if mode is not None else getattr(settings, "WHATSAPP_FLOW_MODE", "")
+        ).strip()
+        if flow_mode and flow_mode.lower() != "published":
+            parameters["mode"] = flow_mode
+
+        interactive: dict[str, Any] = {
+            "type": "flow",
+            "body": {"text": str(body_text or "Choose a date and time")[:1024]},
+            "action": {"name": "flow", "parameters": parameters},
+        }
+        if header_text:
+            interactive["header"] = {"type": "text", "text": str(header_text)[:60]}
+        if footer_text:
+            interactive["footer"] = {"text": str(footer_text)[:60]}
+
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": str(to_phone).strip(),
             "type": "interactive",
             "interactive": interactive,
         }
