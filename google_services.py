@@ -43,6 +43,17 @@ LEAD_STATUS_RANK = {"New Enquiry": 0, "Callback Requested": 1, "Booked": 2}
 
 BOOKINGS_TAB = "Bookings"
 BOOKING_CONFIRMED_COL = "reminder_confirmed_at"
+
+# Canonical weekly ROI digest metrics. Every key consumed by
+# scheduler.send_weekly_roi_digest must be present with a numeric default so an
+# empty or unreadable sheet can never raise a KeyError in the digest.
+ROI_METRIC_DEFAULTS: dict[str, int] = {
+    "confirmed_bookings": 0,
+    "waitlist_recovered_count": 0,
+    "followups_sent": 0,
+    "reviews_sent": 0,
+    "total_booked_value_inr": 0,
+}
 BOOKINGS_ID_COL = "booking_id"
 BOOKINGS_STATUS_COL = "status"
 ACTIVE_STATUSES = ("CONFIRMED",)
@@ -853,30 +864,52 @@ class GoogleWorkspaceClient:
     # =========================================================================
 
     def get_weekly_roi_metrics(self, days: int = 7) -> dict[str, Any]:
-        """Aggregates 7-day booking, waitlist recovery, and follow-up stats for the ROI Digest."""
-        cutoff_dt = datetime.now(settings.tz) - timedelta(days=days)
-        services = self.get_clinic_services()
-        avg_fee = (
-            sum(s["fee"] for s in services) / len(services) if services else 500.0
-        )
+        """Aggregates 7-day booking, waitlist recovery, and follow-up stats for the ROI Digest.
 
-        bookings_ws = self._worksheet("Bookings")
-        booking_rows = bookings_ws.get_all_records()
+        Always returns every key consumed by ``scheduler.send_weekly_roi_digest``
+        with a numeric default, even when the Bookings/Waitlist or FollowUps sheet
+        is empty or fails to load. A partial sheet failure only zeroes the metrics
+        that depend on that sheet.
+        """
+        metrics: dict[str, Any] = dict(ROI_METRIC_DEFAULTS)
+        cutoff_dt = datetime.now(settings.tz) - timedelta(days=days)
+
+        try:
+            services = self.get_clinic_services()
+            avg_fee = (
+                sum(s["fee"] for s in services) / len(services) if services else 500.0
+            )
+        except Exception:
+            logger.warning("roi_metrics_services_failed; using default fee", exc_info=True)
+            avg_fee = 500.0
+
+        try:
+            bookings_ws = self._worksheet("Bookings")
+            booking_rows = bookings_ws.get_all_records()
+        except Exception:
+            logger.warning(
+                "roi_metrics_bookings_failed; waitlist and booking metrics default to 0",
+                exc_info=True,
+            )
+            booking_rows = []
 
         confirmed_count = 0
         waitlist_recovered = 0
         total_revenue = 0.0
 
         for row in booking_rows:
-            created_raw = str(row.get("created_at", "")).strip()
-            status = str(row.get("status", "")).strip().upper()
-            if not created_raw or status != "CONFIRMED":
-                continue
             try:
-                created_dt = datetime.fromisoformat(created_raw).astimezone(settings.tz)
-            except ValueError:
-                continue
-            if created_dt >= cutoff_dt:
+                created_raw = str(row.get("created_at", "")).strip()
+                status = str(row.get("status", "")).strip().upper()
+                if not created_raw or status != "CONFIRMED":
+                    continue
+                try:
+                    created_dt = datetime.fromisoformat(created_raw).astimezone(settings.tz)
+                except (TypeError, ValueError):
+                    continue
+                if created_dt < cutoff_dt:
+                    continue
+
                 confirmed_count += 1
                 fee_raw = row.get("fee") or row.get("price") or avg_fee
                 try:
@@ -885,25 +918,44 @@ class GoogleWorkspaceClient:
                     total_revenue += avg_fee
                 if "waitlist" in str(row.get("notes", "")).lower():
                     waitlist_recovered += 1
+            except Exception:
+                logger.warning("roi_metrics_row_skipped", exc_info=True)
+                continue
 
-        fu_ws = self._worksheet("FollowUps")
-        fu_rows = fu_ws.get_all_records()
+        try:
+            fu_ws = self._worksheet("FollowUps")
+            fu_rows = fu_ws.get_all_records()
+        except Exception:
+            logger.warning(
+                "roi_metrics_followups_failed; follow-up metrics default to 0",
+                exc_info=True,
+            )
+            fu_rows = []
+
         followups_sent = 0
         reviews_triggered = 0
         for row in fu_rows:
-            status = str(row.get("status", "")).strip().upper()
-            if status in ("SENT", "REVIEW_SENT", "BOOKING_REQUESTED"):
-                followups_sent += 1
-            if str(row.get("review_sent", "")).strip().upper() == "TRUE":
-                reviews_triggered += 1
+            try:
+                status = str(row.get("status", "")).strip().upper()
+                if status in ("SENT", "REVIEW_SENT", "BOOKING_REQUESTED"):
+                    followups_sent += 1
+                review_raw = str(row.get("review_sent", "")).strip().upper()
+                if review_raw in ("TRUE", "1", "YES"):
+                    reviews_triggered += 1
+            except Exception:
+                logger.warning("roi_metrics_followup_row_skipped", exc_info=True)
+                continue
 
-        return {
-            "confirmed_bookings": confirmed_count,
-            "waitlist_recovered": waitlist_recovered,
-            "followups_sent": followups_sent,
-            "reviews_triggered": reviews_triggered,
-            "estimated_revenue": round(total_revenue, 2),
-        }
+        metrics["confirmed_bookings"] = confirmed_count
+        metrics["waitlist_recovered_count"] = waitlist_recovered
+        metrics["followups_sent"] = followups_sent
+        metrics["reviews_sent"] = reviews_triggered
+        metrics["total_booked_value_inr"] = int(round(total_revenue))
+        # Backwards-compatible aliases retained for older callers/docs.
+        metrics["waitlist_recovered"] = waitlist_recovered
+        metrics["reviews_triggered"] = reviews_triggered
+        metrics["estimated_revenue"] = round(total_revenue, 2)
+        return metrics
 
 
 def _worksheet(tab_name: str):

@@ -37,6 +37,17 @@ def _mask_phone(phone: str) -> str:
     return "******" + digits[-4:]
 
 
+def _as_int(raw: Any, *, default: int = 0) -> int:
+    """Best-effort int coercion so digest formatting never raises on bad sheet data."""
+    try:
+        if isinstance(raw, bool):
+            raise TypeError
+        return int(float(raw))
+    except (TypeError, ValueError):
+        logger.warning("Non-numeric ROI metric value: %r", raw)
+        return default
+
+
 def build_reminder_buttons(booking_id: str) -> list[dict[str, str]]:
     """Builds the 24h reminder's three reply buttons, reusing existing action ids."""
     buttons = [
@@ -153,19 +164,22 @@ class ClinicReminderScheduler:
         gws_stats = await asyncio.to_thread(self.gws.get_weekly_roi_metrics, 7)
         gws_stats = _normalize_metrics(gws_stats)
         call_stats = self.sessions.get_weekly_missed_call_stats(7)
+        if not isinstance(call_stats, dict):
+            call_stats = {}
 
         now_ist = datetime.now(settings.tz)
         week_label = now_ist.strftime("%d %b %Y")
+        booked_value_inr = _as_int(gws_stats.get("total_booked_value_inr", 0))
 
         digest_text = (
             f"📊 *Weekly Clinic ROI Digest*\n"
             f"_{settings.CLINIC_NAME} • Week ending {week_label}_\n\n"
-            f"📅 *Appointments Booked:* {gws_stats['confirmed_bookings']}\n"
-            f"⚡ *Cancelled Chairs Refilled:* {gws_stats['waitlist_recovered_count']}\n"
-            f"📞 *Missed Calls Deflected:* {call_stats['unique_callers']} callers ({call_stats['total_calls']} calls)\n"
-            f"🩺 *Follow-Ups Sent:* {gws_stats['followups_sent']}\n"
-            f"⭐ *Google Review Links Sent:* {gws_stats['reviews_sent']}\n\n"
-            f"💵 *Total Pipeline Booked:* ₹{gws_stats['total_booked_value_inr']:,}\n\n"
+            f"📅 *Appointments Booked:* {gws_stats.get('confirmed_bookings', 0)}\n"
+            f"⚡ *Cancelled Chairs Refilled:* {gws_stats.get('waitlist_recovered_count', 0)}\n"
+            f"📞 *Missed Calls Deflected:* {call_stats.get('unique_callers', 0)} callers ({call_stats.get('total_calls', 0)} calls)\n"
+            f"🩺 *Follow-Ups Sent:* {gws_stats.get('followups_sent', 0)}\n"
+            f"⭐ *Google Review Links Sent:* {gws_stats.get('reviews_sent', 0)}\n\n"
+            f"💵 *Total Pipeline Booked:* ₹{booked_value_inr:,}\n\n"
             "_Automated by your 24/7 WhatsApp Front Desk_"
         )
 

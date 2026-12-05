@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import scheduler
+from google_services import GoogleWorkspaceClient
 from scheduler import ClinicReminderScheduler, _normalize_metrics
 
 
@@ -101,3 +102,96 @@ async def test_weekly_roi_digest_omits_money_recovered_line(
     assert "Est. Waitlist Revenue Saved" not in sent_text
     assert "recovered_value_inr" not in sent_text
     assert "Total Pipeline Booked" in sent_text
+
+
+@pytest.mark.parametrize(
+    "gws_stats",
+    [
+        pytest.param({}, id="empty"),
+        pytest.param(
+            {"confirmed_bookings": 4},
+            id="missing_waitlist_and_money_keys",
+        ),
+        pytest.param(
+            {"waitlist_recovered_count": 2, "followups_sent": 1},
+            id="missing_confirmed_and_review_keys",
+        ),
+    ],
+)
+async def test_weekly_roi_digest_handles_missing_gws_stats_keys(
+    roi_engine, mock_gs, mock_wa, monkeypatch, tmp_path, gws_stats
+):
+    """A partial/empty metrics dict must never raise KeyError or a 500."""
+    mock_gs.get_weekly_roi_metrics.return_value = gws_stats
+    roi_engine.sessions.get_weekly_missed_call_stats.return_value = {
+        "unique_callers": 0,
+        "total_calls": 0,
+    }
+    monkeypatch.setattr(scheduler.settings, "DOCTOR_PHONE", "919876543210")
+    monkeypatch.setattr(scheduler, "ROI_STATE_FILE", tmp_path / ".last_roi_digest_date")
+
+    digest = await roi_engine.send_weekly_roi_digest()
+
+    assert digest["status"] == "sent"
+    sent_text = roi_engine.wa.send_text.await_args.args[1]
+    assert "Cancelled Chairs Refilled" in sent_text
+    assert "Total Pipeline Booked" in sent_text
+    assert "₹0" in sent_text
+
+
+async def test_weekly_roi_digest_survives_non_numeric_money_value(
+    roi_engine, mock_gs, mock_wa, monkeypatch, tmp_path
+):
+    mock_gs.get_weekly_roi_metrics.return_value = {
+        "confirmed_bookings": 1,
+        "waitlist_recovered_count": 0,
+        "followups_sent": 0,
+        "reviews_sent": 0,
+        "total_booked_value_inr": "n/a",
+    }
+    roi_engine.sessions.get_weekly_missed_call_stats.return_value = {
+        "unique_callers": 3,
+        "total_calls": 5,
+    }
+    monkeypatch.setattr(scheduler.settings, "DOCTOR_PHONE", "919876543210")
+    monkeypatch.setattr(scheduler, "ROI_STATE_FILE", tmp_path / ".last_roi_digest_date")
+
+    await roi_engine.send_weekly_roi_digest()
+
+    sent_text = roi_engine.wa.send_text.await_args.args[1]
+    assert "₹0" in sent_text
+    assert "3 callers (5 calls)" in sent_text
+
+
+def test_get_weekly_roi_metrics_returns_numeric_defaults_when_sheets_fail():
+    """The producer must always emit every digest key, even if sheets blow up."""
+    gws = GoogleWorkspaceClient.__new__(GoogleWorkspaceClient)
+    gws.get_clinic_services = MagicMock(return_value=[])
+    gws._worksheet = MagicMock(side_effect=RuntimeError("sheet unavailable"))
+
+    stats = gws.get_weekly_roi_metrics(7)
+
+    for key in (
+        "confirmed_bookings",
+        "waitlist_recovered_count",
+        "followups_sent",
+        "reviews_sent",
+        "total_booked_value_inr",
+    ):
+        assert stats[key] == 0
+
+
+def test_get_weekly_roi_metrics_returns_defaults_for_empty_sheets():
+    gws = GoogleWorkspaceClient.__new__(GoogleWorkspaceClient)
+    gws.get_clinic_services = MagicMock(return_value=[])
+    empty_ws = MagicMock(name="worksheet")
+    empty_ws.get_all_records.return_value = []
+    gws._worksheet = MagicMock(return_value=empty_ws)
+
+    stats = gws.get_weekly_roi_metrics(7)
+
+    assert stats["confirmed_bookings"] == 0
+    assert stats["waitlist_recovered_count"] == 0
+    assert stats["followups_sent"] == 0
+    assert stats["reviews_sent"] == 0
+    assert stats["total_booked_value_inr"] == 0
