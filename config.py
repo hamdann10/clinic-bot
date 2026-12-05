@@ -14,7 +14,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    CLINIC_NAME: str = "Our Clinic"
+    CLINIC_NAME: str = "Dero Skin Clinic"
     MISSED_CALL_WEBHOOK_SECRET: str = "missed_call_secret_2026"
     TEMPLATE_MISSED_CALL: str = "clinic_missed_call_deflect"
 

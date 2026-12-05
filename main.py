@@ -102,7 +102,7 @@ async def trigger_scheduler_now() -> dict[str, Any]:
 
 @app.post("/admin/run-roi-digest")
 async def trigger_roi_digest_now() -> dict[str, Any]:
-    """Manually sends the Weekly Clinic ROI Digest to DOCTOR_PHONE for immediate testing."""
+    """Manually sends the Weekly Clinic Report to DOCTOR_PHONE for immediate testing."""
     return await scheduler.send_weekly_roi_digest()
 
 

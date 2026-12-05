@@ -101,7 +101,8 @@ async def test_weekly_roi_digest_omits_money_recovered_line(
     sent_text = roi_engine.wa.send_text.await_args.args[1]
     assert "Est. Waitlist Revenue Saved" not in sent_text
     assert "recovered_value_inr" not in sent_text
-    assert "Total Pipeline Booked" in sent_text
+    assert "Total Pipeline Booked" not in sent_text
+    assert "₹" not in sent_text
 
 
 @pytest.mark.parametrize(
@@ -134,17 +135,64 @@ async def test_weekly_roi_digest_handles_missing_gws_stats_keys(
 
     assert digest["status"] == "sent"
     sent_text = roi_engine.wa.send_text.await_args.args[1]
-    assert "Cancelled Chairs Refilled" in sent_text
-    assert "Total Pipeline Booked" in sent_text
-    assert "₹0" in sent_text
+    assert "Weekly Clinic Report" in sent_text
+    assert "Cancelled Slots Refilled" in sent_text
+    assert "Voice AI Calls Attended" in sent_text
+    assert "Total Pipeline Booked" not in sent_text
 
 
-async def test_weekly_roi_digest_survives_non_numeric_money_value(
+async def test_weekly_roi_digest_includes_after_hours_and_clinic_name(
     roi_engine, mock_gs, mock_wa, monkeypatch, tmp_path
 ):
     mock_gs.get_weekly_roi_metrics.return_value = {
-        "confirmed_bookings": 1,
-        "waitlist_recovered_count": 0,
+        "confirmed_bookings": 5,
+        "after_hours_booked_count": 2,
+        "waitlist_recovered_count": 1,
+        "followups_sent": 3,
+        "reviews_sent": 4,
+    }
+    roi_engine.sessions.get_weekly_missed_call_stats.return_value = {}
+    monkeypatch.setattr(scheduler.settings, "DOCTOR_PHONE", "919876543210")
+    monkeypatch.setattr(scheduler.settings, "CLINIC_NAME", "Dero Skin Clinic")
+    monkeypatch.setattr(scheduler, "ROI_STATE_FILE", tmp_path / ".last_roi_digest_date")
+
+    await roi_engine.send_weekly_roi_digest()
+
+    sent_text = roi_engine.wa.send_text.await_args.args[1]
+    assert "Dero Skin Clinic • Week ending" in sent_text
+    assert "📅 *Appointments Booked:* 5 (2 after-hours)" in sent_text
+    assert "📞 *Voice AI Calls Attended:* 0" in sent_text
+    assert "⚡ *Cancelled Slots Refilled:* 1" in sent_text
+    assert "🩺 *Follow-Ups Sent:* 3" in sent_text
+    assert "⭐ *Google Review Links Sent:* 4" in sent_text
+    assert sent_text.rstrip().endswith("_24/7 AI Front Desk_")
+
+
+async def test_weekly_roi_digest_omits_after_hours_suffix_when_zero(
+    roi_engine, mock_gs, mock_wa, monkeypatch, tmp_path
+):
+    mock_gs.get_weekly_roi_metrics.return_value = {
+        "confirmed_bookings": 5,
+        "after_hours_booked_count": 0,
+    }
+    roi_engine.sessions.get_weekly_missed_call_stats.return_value = {}
+    monkeypatch.setattr(scheduler.settings, "DOCTOR_PHONE", "919876543210")
+    monkeypatch.setattr(scheduler, "ROI_STATE_FILE", tmp_path / ".last_roi_digest_date")
+
+    await roi_engine.send_weekly_roi_digest()
+
+    sent_text = roi_engine.wa.send_text.await_args.args[1]
+    assert "📅 *Appointments Booked:* 5\n" in sent_text
+    assert "after-hours" not in sent_text
+
+
+async def test_weekly_roi_digest_survives_non_numeric_metric_values(
+    roi_engine, mock_gs, mock_wa, monkeypatch, tmp_path
+):
+    mock_gs.get_weekly_roi_metrics.return_value = {
+        "confirmed_bookings": "n/a",
+        "after_hours_booked_count": None,
+        "waitlist_recovered_count": "2",
         "followups_sent": 0,
         "reviews_sent": 0,
         "total_booked_value_inr": "n/a",
@@ -159,8 +207,8 @@ async def test_weekly_roi_digest_survives_non_numeric_money_value(
     await roi_engine.send_weekly_roi_digest()
 
     sent_text = roi_engine.wa.send_text.await_args.args[1]
-    assert "₹0" in sent_text
-    assert "3 callers (5 calls)" in sent_text
+    assert "📅 *Appointments Booked:* 0\n" in sent_text
+    assert "⚡ *Cancelled Slots Refilled:* 2" in sent_text
 
 
 def test_get_weekly_roi_metrics_returns_numeric_defaults_when_sheets_fail():

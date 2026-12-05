@@ -169,18 +169,27 @@ class ClinicReminderScheduler:
 
         now_ist = datetime.now(settings.tz)
         week_label = now_ist.strftime("%d %b %Y")
-        booked_value_inr = _as_int(gws_stats.get("total_booked_value_inr", 0))
+
+        booked = _as_int(gws_stats.get("confirmed_bookings", 0))
+        after_hours = _as_int(gws_stats.get("after_hours_booked_count", 0))
+        voice_ai_calls = _as_int(gws_stats.get("voice_ai_calls_attended", 0))
+        slots_refilled = _as_int(gws_stats.get("waitlist_recovered_count", 0))
+        followups_sent_metric = _as_int(gws_stats.get("followups_sent", 0))
+        review_links_sent = _as_int(gws_stats.get("reviews_sent", 0))
+
+        booked_str = (
+            f"{booked} ({after_hours} after-hours)" if after_hours > 0 else f"{booked}"
+        )
 
         digest_text = (
-            f"📊 *Weekly Clinic ROI Digest*\n"
+            f"📊 *Weekly Clinic Report*\n"
             f"_{settings.CLINIC_NAME} • Week ending {week_label}_\n\n"
-            f"📅 *Appointments Booked:* {gws_stats.get('confirmed_bookings', 0)}\n"
-            f"⚡ *Cancelled Chairs Refilled:* {gws_stats.get('waitlist_recovered_count', 0)}\n"
-            f"📞 *Missed Calls Deflected:* {call_stats.get('unique_callers', 0)} callers ({call_stats.get('total_calls', 0)} calls)\n"
-            f"🩺 *Follow-Ups Sent:* {gws_stats.get('followups_sent', 0)}\n"
-            f"⭐ *Google Review Links Sent:* {gws_stats.get('reviews_sent', 0)}\n\n"
-            f"💵 *Total Pipeline Booked:* ₹{booked_value_inr:,}\n\n"
-            "_Automated by your 24/7 WhatsApp Front Desk_"
+            f"📅 *Appointments Booked:* {booked_str}\n"
+            f"📞 *Voice AI Calls Attended:* {voice_ai_calls}\n"
+            f"⚡ *Cancelled Slots Refilled:* {slots_refilled}\n"
+            f"🩺 *Follow-Ups Sent:* {followups_sent_metric}\n"
+            f"⭐ *Google Review Links Sent:* {review_links_sent}\n\n"
+            "_24/7 AI Front Desk_"
         )
 
         await self.wa.send_text(settings.DOCTOR_PHONE.strip(), digest_text)
