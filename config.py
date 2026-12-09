@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     WHATSAPP_FLOW_PRIVATE_KEY: str = ""
     WHATSAPP_FLOW_MODE: str = "draft"
 
+    # Single-Writer Internal API (clinic-voice-agent)
+    # Blank disables every /internal/* route (they answer HTTP 503).
+    INTERNAL_API_KEY: str = ""
+
     # Production hardening
     META_APP_SECRET: str = ""
     # Optional dedicated secret for the WhatsApp Flow endpoint (falls back to META_APP_SECRET).

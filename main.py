@@ -10,6 +10,7 @@ from typing import Any, Optional
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 
 import flow_endpoint
+import internal_api
 import whatsapp_client
 from booking_engine import ClinicBookingEngine
 from config import get_settings
@@ -27,6 +28,10 @@ logger = logging.getLogger("clinic_webhook")
 
 engine = ClinicBookingEngine()
 scheduler = ClinicReminderScheduler(gws=engine.gws, wa=engine.wa, sessions=engine.sessions)
+
+# The voice agent's Single-Writer API reuses this exact engine, so it shares the
+# same Calendar client, Sheets caches and slot logic as the WhatsApp flow.
+internal_api.set_engine(engine)
 
 
 @asynccontextmanager
@@ -56,6 +61,8 @@ app = FastAPI(
     lifespan=lifespan,
     **_docs_urls(settings.ENV),
 )
+
+app.include_router(internal_api.router)
 
 
 def _verify_meta_signature(raw_body: bytes, header_value: str, app_secret: str) -> bool:

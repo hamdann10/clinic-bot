@@ -345,6 +345,62 @@ class WhatsAppClient:
         return await self._post(payload)
 
 
+UNDELIVERABLE_ERROR_CODE = 131026
+
+
+def _meta_error_code(exc: "httpx.HTTPStatusError") -> Optional[int]:
+    """Best-effort extraction of Meta's numeric error code from a failed send."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None
+    try:
+        payload = response.json()
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    for key in ("code", "error_subcode"):
+        try:
+            return int(error.get(key))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+async def send_template(
+    to_phone: str,
+    template_name: str,
+    body_params: list[str],
+    language_code: str = "en",
+) -> dict[str, Any]:
+    """Sends an approved Utility template.
+
+    Meta error ``131026`` (recipient not on WhatsApp) means the message can
+    never be delivered, so it is logged and reported instead of raised: a
+    voice booking must still succeed when WhatsApp is unreachable.
+    """
+    try:
+        return await WhatsAppClient().send_template(
+            to_phone=to_phone,
+            template_name=template_name,
+            body_params=body_params,
+            language_code=language_code,
+        )
+    except httpx.HTTPStatusError as exc:
+        if _meta_error_code(exc) == UNDELIVERABLE_ERROR_CODE:
+            logger.warning(
+                "template_undeliverable template=%s to=%s code=%s",
+                template_name,
+                "******" + str(to_phone)[-4:],
+                UNDELIVERABLE_ERROR_CODE,
+            )
+            return {"ok": False, "undeliverable": True}
+        raise
+
+
 async def send_ai_buttons(
     to: str,
     body: str,

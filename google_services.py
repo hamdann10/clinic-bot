@@ -53,10 +53,67 @@ ROI_METRIC_DEFAULTS: dict[str, int] = {
     "followups_sent": 0,
     "reviews_sent": 0,
     "total_booked_value_inr": 0,
+    "voice_ai_calls_attended": 0,
+    "voice_bookings_count": 0,
+    "after_hours_booked_count": 0,
 }
 BOOKINGS_ID_COL = "booking_id"
 BOOKINGS_STATUS_COL = "status"
-ACTIVE_STATUSES = ("CONFIRMED",)
+ACTIVE_STATUS = "CONFIRMED"
+CANCELLED_STATUS = "CANCELLED"
+ACTIVE_STATUSES = (ACTIVE_STATUS,)
+
+# Exact Row 1 order the voice agent relies on when appending to Bookings.
+VOICE_BOOKING_COLUMNS = [
+    "booking_id",
+    "created_at",
+    "user_phone",
+    "patient_name",
+    "service",
+    "appointment_date",
+    "start_time",
+    "end_time",
+    "start_iso",
+    "end_iso",
+    "calendar_event_id",
+    "status",
+    "notes",
+    "reminder_sent",
+    "followup_plan",
+    "reminder_2h_sent",
+    "patient_confirmed",
+    "reminder_confirmed_at",
+]
+# The live sheet names the reservation dropdown `follow_up_after`; accept both.
+VOICE_BOOKING_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
+    "followup_plan": ("follow_up_after",),
+}
+
+CALLBACKS_TAB = "Callbacks"
+CALLBACKS_COLUMNS = [
+    "callback_id",
+    "created_at",
+    "user_phone",
+    "patient_name",
+    "reason",
+    "preferred_time",
+    "source",
+    "status",
+]
+CALLBACK_STATUS_PENDING = "PENDING"
+
+VOICE_CALLS_TAB = "Voice_Calls"
+VOICE_CALLS_COLUMNS = [
+    "call_id",
+    "created_at",
+    "user_phone",
+    "outcome",
+    "booking_id",
+    "after_hours",
+    "notes",
+]
+VOICE_OUTCOME_ATTENDED = "ATTENDED"
+VOICE_OUTCOME_BOOKED = "BOOKED"
 
 GSPREAD_RETRY_TOTAL = 3
 GSPREAD_RETRY_BACKOFF = 0.5
@@ -611,6 +668,250 @@ class GoogleWorkspaceClient:
         ws.update_cell(row_idx, col_idx, "TRUE")
 
     # =========================================================================
+    # SINGLE-WRITER INTERNAL API (VOICE AGENT) WRITES
+    # =========================================================================
+
+    def ensure_tab(self, tab_name: str, columns: list[str]) -> gspread.Worksheet:
+        """Returns the worksheet, creating the tab/headers when they don't exist.
+
+        Existing tabs are never re-ordered or overwritten: only missing headers
+        are appended to the right of Row 1.
+        """
+        try:
+            ws = self._worksheet(tab_name)
+        except gspread.WorksheetNotFound:
+            ws = self.spreadsheet.add_worksheet(
+                title=tab_name, rows=500, cols=max(len(columns), 8)
+            )
+
+        headers = list(ws.row_values(1) or [])
+        if not headers:
+            ws.append_row(list(columns), value_input_option="RAW")
+            return ws
+
+        for column in columns:
+            if column not in headers:
+                headers.append(column)
+                self._ensure_column(ws, column)
+        return ws
+
+    def reschedule_calendar_event(
+        self, event_id: str, start_iso: str, end_iso: str
+    ) -> None:
+        """Moves an existing calendar event; a stale/missing event never blocks."""
+        if not event_id:
+            return
+        try:
+            self.calendar.events().patch(
+                calendarId=settings.GOOGLE_CALENDAR_ID,
+                eventId=event_id,
+                body={
+                    "start": {"dateTime": start_iso, "timeZone": str(settings.tz)},
+                    "end": {"dateTime": end_iso, "timeZone": str(settings.tz)},
+                },
+            ).execute()
+        except Exception as exc:
+            logger.warning(
+                "Calendar event %s reschedule skipped/failed: %s", event_id, exc
+            )
+
+    def booking_id_exists(self, booking_id: str) -> bool:
+        """True when the id already appears in Bookings, whatever the status."""
+        target = str(booking_id or "").strip().upper()
+        if not target:
+            return False
+        ws = self._worksheet("Bookings")
+        return any(
+            str(row.get("booking_id", "")).strip().upper() == target
+            for row in ws.get_all_records()
+        )
+
+    def find_active_booking(
+        self, *, booking_id: str, user_phone: str
+    ) -> Optional[dict[str, Any]]:
+        """Returns an ACTIVE (CONFIRMED) booking only when it belongs to the phone."""
+        target_id = str(booking_id or "").strip().upper()
+        if not target_id:
+            return None
+        target_phone = _safe_phone(user_phone)
+        if not target_phone:
+            return None
+
+        ws = self._worksheet("Bookings")
+        for idx, row in enumerate(ws.get_all_records(), start=2):
+            if str(row.get("booking_id", "")).strip().upper() != target_id:
+                continue
+            if str(row.get("status", "")).strip().upper() != ACTIVE_STATUS:
+                continue
+            if _safe_phone(row.get("user_phone", "")) != target_phone:
+                continue
+            row["_row_idx"] = idx
+            return row
+        return None
+
+    def list_upcoming_bookings(
+        self, user_phone: str, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Every ACTIVE booking for a phone whose start is still in the IST future."""
+        target_phone = _safe_phone(user_phone)
+        if not target_phone:
+            return []
+
+        ws = self._worksheet("Bookings")
+        now_dt = datetime.now(settings.tz)
+        upcoming: list[tuple[datetime, dict[str, Any]]] = []
+
+        for row in ws.get_all_records():
+            if str(row.get("status", "")).strip().upper() != ACTIVE_STATUS:
+                continue
+            if _safe_phone(row.get("user_phone", "")) != target_phone:
+                continue
+
+            start_dt = _row_start_datetime(row)
+            if start_dt is None or start_dt < now_dt:
+                continue
+
+            upcoming.append(
+                (
+                    start_dt,
+                    {
+                        "booking_id": str(row.get("booking_id", "")).strip(),
+                        "patient_name": str(row.get("patient_name", "")).strip(),
+                        "service": str(row.get("service", "")).strip(),
+                        "appointment_date": str(row.get("appointment_date", "")).strip(),
+                        "start_time": str(row.get("start_time", "")).strip(),
+                        "end_time": str(row.get("end_time", "")).strip(),
+                        "status": str(row.get("status", "")).strip(),
+                    },
+                )
+            )
+
+        upcoming.sort(key=lambda pair: pair[0])
+        return [row for _, row in upcoming[:limit]]
+
+    def update_booking_row(self, row_idx: int, fields: dict[str, Any]) -> None:
+        """Writes only the given columns, found by header name (never by index)."""
+        if not fields:
+            return
+        ws = self._worksheet("Bookings")
+        for column, value in fields.items():
+            col_idx = self._ensure_column(ws, column)
+            ws.update_cell(int(row_idx), col_idx, value)
+
+    def create_voice_booking_record(
+        self,
+        *,
+        booking_id: str,
+        user_phone: str,
+        patient_name: str,
+        service: str,
+        appointment_date: str,
+        start_time: str,
+        end_time: str,
+        start_iso: str,
+        end_iso: str,
+        calendar_event_id: str,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Appends a voice-agent booking, aligned to Bookings' exact Row 1 order."""
+        ws = self._worksheet("Bookings")
+        headers = list(ws.row_values(1) or [])
+        for column in VOICE_BOOKING_COLUMNS:
+            if column in headers:
+                continue
+            aliases = VOICE_BOOKING_COLUMN_ALIASES.get(column, ())
+            if any(alias in headers for alias in aliases):
+                continue
+            headers.append(column)
+            self._ensure_column(ws, column)
+
+        try:
+            matched = next(
+                (
+                    s
+                    for s in self.get_clinic_services()
+                    if str(s.get("service_name", "")).strip().lower()
+                    == str(service).strip().lower()
+                ),
+                None,
+            )
+            fee_val = float(matched["fee"]) if matched else 500.0
+        except Exception:
+            fee_val = 500.0
+
+        record = {
+            "booking_id": booking_id,
+            "created_at": datetime.now(settings.tz).isoformat(),
+            "user_phone": _normalize_phone(user_phone),
+            "patient_name": patient_name,
+            "service": service,
+            "appointment_date": appointment_date,
+            "start_time": start_time,
+            "end_time": end_time,
+            "start_iso": start_iso,
+            "end_iso": end_iso,
+            "calendar_event_id": calendar_event_id,
+            "status": ACTIVE_STATUS,
+            "notes": notes,
+            "reminder_sent": "FALSE",
+            "followup_plan": "",
+            "follow_up_after": "",
+            "reminder_2h_sent": "FALSE",
+            "patient_confirmed": "FALSE",
+            "reminder_confirmed_at": "",
+            "fee": fee_val,
+            "price": fee_val,
+        }
+        self._append_mapped_row(ws, record)
+        return record
+
+    def append_callback(
+        self,
+        *,
+        user_phone: str,
+        patient_name: str = "",
+        reason: str = "",
+        preferred_time: str = "",
+    ) -> dict[str, Any]:
+        """Appends a reception callback request with an IST timestamp."""
+        ws = self.ensure_tab(CALLBACKS_TAB, CALLBACKS_COLUMNS)
+        record = {
+            "callback_id": f"CB-{uuid.uuid4().hex[:6].upper()}",
+            "created_at": datetime.now(settings.tz).isoformat(),
+            "user_phone": _normalize_phone(user_phone),
+            "patient_name": patient_name,
+            "reason": reason,
+            "preferred_time": preferred_time,
+            "source": "voice",
+            "status": CALLBACK_STATUS_PENDING,
+        }
+        self._append_mapped_row(ws, record)
+        return record
+
+    def record_voice_call(
+        self,
+        *,
+        user_phone: str,
+        outcome: str,
+        booking_id: str = "",
+        after_hours: bool = False,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Appends one voice-agent call event (source of Weekly Clinic Report counters)."""
+        ws = self.ensure_tab(VOICE_CALLS_TAB, VOICE_CALLS_COLUMNS)
+        record = {
+            "call_id": f"VC-{uuid.uuid4().hex[:6].upper()}",
+            "created_at": datetime.now(settings.tz).isoformat(),
+            "user_phone": _normalize_phone(user_phone),
+            "outcome": str(outcome).strip().upper(),
+            "booking_id": booking_id,
+            "after_hours": "TRUE" if after_hours else "FALSE",
+            "notes": notes,
+        }
+        self._append_mapped_row(ws, record)
+        return record
+
+    # =========================================================================
     # PRIORITY WAITLIST MANAGEMENT
     # =========================================================================
 
@@ -951,6 +1252,44 @@ class GoogleWorkspaceClient:
         metrics["followups_sent"] = followups_sent
         metrics["reviews_sent"] = reviews_triggered
         metrics["total_booked_value_inr"] = int(round(total_revenue))
+
+        voice_attended = 0
+        voice_bookings = 0
+        after_hours_booked = 0
+        try:
+            voice_rows = self._worksheet(VOICE_CALLS_TAB).get_all_records()
+        except Exception:
+            logger.warning(
+                "roi_metrics_voice_calls_failed; voice metrics default to 0",
+                exc_info=True,
+            )
+            voice_rows = []
+
+        for row in voice_rows:
+            try:
+                created_raw = str(row.get("created_at", "")).strip()
+                if not created_raw:
+                    continue
+                try:
+                    created_dt = datetime.fromisoformat(created_raw).astimezone(settings.tz)
+                except (TypeError, ValueError):
+                    continue
+                if created_dt < cutoff_dt:
+                    continue
+
+                voice_attended += 1
+                if str(row.get("outcome", "")).strip().upper() == VOICE_OUTCOME_BOOKED:
+                    voice_bookings += 1
+                    if str(row.get("after_hours", "")).strip().upper() in ("TRUE", "1", "YES"):
+                        after_hours_booked += 1
+            except Exception:
+                logger.warning("roi_metrics_voice_row_skipped", exc_info=True)
+                continue
+
+        metrics["voice_ai_calls_attended"] = voice_attended
+        metrics["voice_bookings_count"] = voice_bookings
+        metrics["after_hours_booked_count"] = after_hours_booked
+
         # Backwards-compatible aliases retained for older callers/docs.
         metrics["waitlist_recovered"] = waitlist_recovered
         metrics["reviews_triggered"] = reviews_triggered
@@ -978,6 +1317,36 @@ def _normalize_phone(raw: str) -> str:
     if len(digits) == 10:
         return f"91{digits}"
     return digits
+
+
+def _safe_phone(raw: Any) -> str:
+    """Digits for comparison; 10-digit inputs gain the `91` country code."""
+    try:
+        return _normalize_phone(raw)
+    except ValueError:
+        return "".join(ch for ch in str(raw) if ch.isdigit())
+
+
+def _row_start_datetime(row: dict[str, Any]) -> Optional[datetime]:
+    """Resolves a Bookings row's start in IST, preferring start_iso."""
+    raw_iso = str(row.get("start_iso", "")).strip()
+    if raw_iso:
+        try:
+            return datetime.fromisoformat(raw_iso).astimezone(settings.tz)
+        except (TypeError, ValueError):
+            pass
+
+    raw_date = str(row.get("appointment_date", "")).strip()
+    raw_time = str(row.get("start_time", "")).strip()
+    if not raw_date or not raw_time:
+        return None
+    try:
+        hour, minute = (int(part) for part in raw_time.split(":")[:2])
+        return datetime.combine(
+            date.fromisoformat(raw_date), time(hour, minute), tzinfo=settings.tz
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 def _ensure_bookings_column_sync(ws: Any, header: str) -> int:
