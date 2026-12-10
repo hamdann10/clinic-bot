@@ -76,11 +76,15 @@ async def test_confirmed_appends_column_and_writes_timestamp(monkeypatch):
     result = await google_services.mark_booking_visit_confirmed("BK-ABC123")
 
     assert result == "confirmed"
-    assert ws.header_writes == [(4, "reminder_confirmed_at")]
-    assert len(ws.cell_writes) == 1
+    assert ws.header_writes == [
+        (4, "reminder_confirmed_at"),
+        (5, "patient_confirmed"),
+    ]
+    assert len(ws.cell_writes) == 2
     row_idx, col_idx, value = ws.cell_writes[0]
     assert (row_idx, col_idx) == (2, 4)
     assert "T" in value
+    assert ws.cell_writes[1] == (2, 5, "TRUE")
     assert ws.rows[0][1] == "CONFIRMED"
 
 
@@ -94,8 +98,12 @@ async def test_existing_column_is_reused(monkeypatch):
     result = await google_services.mark_booking_visit_confirmed("BK-ABC123")
 
     assert result == "confirmed"
-    assert ws.header_writes == []
+    assert ws.header_writes == [(5, "patient_confirmed")]
     assert ws.cell_writes[0][1] == 4
+    assert ws.cell_writes == [
+        (2, 4, ws.cell_writes[0][2]),
+        (2, 5, "TRUE"),
+    ]
 
 
 async def test_full_grid_adds_a_column_first(monkeypatch):
@@ -109,8 +117,11 @@ async def test_full_grid_adds_a_column_first(monkeypatch):
     result = await google_services.mark_booking_visit_confirmed("BK-ABC123")
 
     assert result == "confirmed"
-    assert ws.add_cols_calls == [1]
-    assert ws.header_writes == [(4, "reminder_confirmed_at")]
+    assert ws.add_cols_calls == [1, 1]
+    assert ws.header_writes == [
+        (4, "reminder_confirmed_at"),
+        (5, "patient_confirmed"),
+    ]
 
 
 async def test_second_call_is_already_confirmed(monkeypatch):
@@ -156,6 +167,7 @@ async def test_column_found_by_header_name_when_reordered(monkeypatch):
     assert result == "confirmed"
     assert ws.cell_writes[0][1] == 2
     assert ws.cell_writes[0][2]
+    assert ws.cell_writes[1] == (2, 4, "TRUE")
 
 
 async def test_status_cell_is_never_written(monkeypatch):
@@ -166,6 +178,23 @@ async def test_status_cell_is_never_written(monkeypatch):
 
     status_col = ws.headers.index("status") + 1
     assert all(col_idx != status_col for _row, col_idx, _value in ws.cell_writes)
+
+
+async def test_patient_confirmed_is_reused_and_set_true_for_dero_rows(monkeypatch):
+    ws = FakeWorksheet(
+        ["booking_id", "status", "reminder_confirmed_at", "patient_confirmed"],
+        [["DERO-AB12", "CONFIRMED", "", "FALSE"]],
+    )
+    _patch_ws(monkeypatch, ws)
+
+    result = await google_services.mark_booking_visit_confirmed("DERO-AB12")
+
+    assert result == "confirmed"
+    assert ws.header_writes == []
+    assert [col_idx for _row, col_idx, _value in ws.cell_writes] == [3, 4]
+    assert ws.cell_writes[0][2]
+    assert ws.cell_writes[1] == (2, 4, "TRUE")
+    assert ws.rows[0][3] == "TRUE"
 
 
 async def test_runs_through_to_thread_and_propagates_api_errors(monkeypatch):

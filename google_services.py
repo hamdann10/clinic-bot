@@ -43,6 +43,7 @@ LEAD_STATUS_RANK = {"New Enquiry": 0, "Callback Requested": 1, "Booked": 2}
 
 BOOKINGS_TAB = "Bookings"
 BOOKING_CONFIRMED_COL = "reminder_confirmed_at"
+BOOKING_PATIENT_CONFIRMED_COL = "patient_confirmed"
 
 # Canonical weekly ROI digest metrics. Every key consumed by
 # scheduler.send_weekly_roi_digest must be present with a numeric default so an
@@ -1394,6 +1395,7 @@ def _mark_booking_visit_confirmed_sync(booking_id: str) -> str:
         return "inactive"
 
     col_idx = _ensure_bookings_column_sync(ws, BOOKING_CONFIRMED_COL)
+    patient_col_idx = _ensure_bookings_column_sync(ws, BOOKING_PATIENT_CONFIRMED_COL)
     existing = ""
     try:
         values = list(ws.row_values(row_idx) or [])
@@ -1407,6 +1409,7 @@ def _mark_booking_visit_confirmed_sync(booking_id: str) -> str:
         return "already_confirmed"
 
     ws.update_cell(row_idx, col_idx, datetime.now(settings.tz).isoformat())
+    ws.update_cell(row_idx, patient_col_idx, "TRUE")
     return "confirmed"
 
 

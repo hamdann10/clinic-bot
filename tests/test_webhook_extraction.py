@@ -4,6 +4,7 @@ from tests.conftest import (
     button_msg,
     list_msg,
     make_webhook_payload,
+    template_button_msg,
     text_msg,
 )
 
@@ -52,6 +53,42 @@ def test_interactive_list_reply_extracts_id(main_module):
     assert len(messages) == 1
     assert messages[0]["message_id"] == "wamid.list.1"
     assert messages[0]["message_text"] == "Row date_2026-12-01 (date_2026-12-01)"
+
+
+def test_template_quick_reply_extracts_text_and_payload(main_module):
+    payload = make_webhook_payload(
+        msg=template_button_msg(
+            "Confirm Visit", "rem_confirm_BK-ABC123", mid="wamid.tpl.1"
+        ),
+    )
+
+    messages = main_module._extract_messages(payload)
+
+    assert len(messages) == 1
+    assert messages[0]["message_id"] == "wamid.tpl.1"
+    assert messages[0]["message_text"] == "Confirm Visit (rem_confirm_BK-ABC123)"
+    assert messages[0]["media_type"] is None
+
+
+def test_template_quick_reply_without_payload_keeps_the_label(main_module):
+    payload = make_webhook_payload(
+        msg=template_button_msg("Cancel Booking", mid="wamid.tpl.2"),
+    )
+
+    messages = main_module._extract_messages(payload)
+
+    assert len(messages) == 1
+    assert messages[0]["message_text"] == "Cancel Booking"
+
+
+def test_template_quick_reply_ignores_blank_payload(main_module):
+    payload = make_webhook_payload(
+        msg=template_button_msg("Reschedule", "", mid="wamid.tpl.3"),
+    )
+
+    messages = main_module._extract_messages(payload)
+
+    assert messages[0]["message_text"] == "Reschedule"
 
 
 def test_status_only_payload_is_ignored(main_module):

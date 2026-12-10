@@ -346,9 +346,10 @@ class WhatsAppClient:
 
 
 UNDELIVERABLE_ERROR_CODE = 131026
+TEMPLATE_NOT_APPROVED_ERROR_CODE = 132001
 
 
-def _meta_error_code(exc: "httpx.HTTPStatusError") -> Optional[int]:
+def meta_error_code(exc: Exception) -> Optional[int]:
     """Best-effort extraction of Meta's numeric error code from a failed send."""
     response = getattr(exc, "response", None)
     if response is None:
@@ -390,7 +391,7 @@ async def send_template(
             language_code=language_code,
         )
     except httpx.HTTPStatusError as exc:
-        if _meta_error_code(exc) == UNDELIVERABLE_ERROR_CODE:
+        if meta_error_code(exc) == UNDELIVERABLE_ERROR_CODE:
             logger.warning(
                 "template_undeliverable template=%s to=%s code=%s",
                 template_name,
@@ -408,6 +409,27 @@ async def send_ai_buttons(
 ) -> None:
     """Module-level wrapper used by ai_enquiry (keeps the existing HTTP stack)."""
     await WhatsAppClient().send_ai_buttons(to, body, buttons)
+
+
+async def send_buttons(
+    to_phone: str,
+    body_text: str,
+    buttons: list[tuple[str, str]],
+    header_text: str | None = None,
+    footer_text: str | None = None,
+) -> dict[str, Any]:
+    """Module-level interactive reply-buttons send.
+
+    Used for the free-form fallback while a scheduled Utility template is still
+    pending Meta approval, so the caller stays inside the 24h service window.
+    """
+    return await WhatsAppClient().send_interactive_buttons(
+        to_phone=to_phone,
+        body_text=body_text,
+        buttons=buttons,
+        header_text=header_text,
+        footer_text=footer_text,
+    )
 
 
 async def send_typing_indicator(message_id: str) -> None:

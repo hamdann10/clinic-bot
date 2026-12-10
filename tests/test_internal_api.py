@@ -173,8 +173,14 @@ def _api_fixture(monkeypatch) -> SimpleNamespace:
     monkeypatch.setattr(internal_api.settings, "INTERNAL_API_KEY", API_KEY)
     template = AsyncMock(return_value={"messages": [{"id": "wamid.template"}]})
     monkeypatch.setattr(internal_api.whatsapp_client, "send_template", template)
+    buttons = AsyncMock(return_value={"messages": [{"id": "wamid.buttons"}]})
+    monkeypatch.setattr(internal_api.whatsapp_client, "send_buttons", buttons)
     return SimpleNamespace(
-        client=TestClient(app), gws=gws, engine=engine, template=template
+        client=TestClient(app),
+        gws=gws,
+        engine=engine,
+        template=template,
+        buttons=buttons,
     )
 
 
@@ -507,6 +513,70 @@ def test_voice_booking_survives_undeliverable_template(api):
     assert response.status_code == 200
     assert response.json()["ok"] is True
     assert len(api.gws.created_records) == 1
+    # 131026 stays silent: no free-form fallback for non-WhatsApp numbers.
+    api.buttons.assert_not_awaited()
+
+
+def test_voice_booking_falls_back_to_interactive_buttons_on_132001(api):
+    api.template.side_effect = _http_status_error(132001)
+
+    response = api.client.post(
+        "/internal/voice-booking",
+        json={
+            "booked": True,
+            "phone": PHONE,
+            "patient_name": "Asha",
+            "service": "General Consultation",
+            "date": FUTURE_DAY_ISO,
+            "start_time": "11:30 AM",
+        },
+        headers=HEADERS,
+    )
+
+    payload = response.json()
+    assert response.status_code == 200
+    assert payload["ok"] is True
+    assert len(api.gws.created_records) == 1
+
+    api.buttons.assert_awaited_once()
+    kwargs = api.buttons.await_args.kwargs
+    assert kwargs["to_phone"] == PHONE
+    body = kwargs["body_text"]
+    assert body.startswith("✅ *Booking Confirmed*")
+    assert "Asha" in body
+    assert payload["booking_id"] in body
+    assert "General Consultation" in body
+    assert FUTURE_DAY.strftime("%a, %d %b %Y") in body
+    assert "11:30 AM" in body
+    assert len(body) <= 1024
+    assert kwargs["buttons"] == [
+        (f"resched_start_{payload['booking_id']}", "Reschedule"),
+        (f"cancel_ask_{payload['booking_id']}", "Cancel Booking"),
+    ]
+
+
+def test_voice_booking_stays_ok_when_132001_fallback_also_fails(api):
+    api.template.side_effect = _http_status_error(132001)
+    api.buttons.side_effect = RuntimeError("meta down")
+
+    response = api.client.post(
+        "/internal/voice-booking",
+        json={
+            "booked": True,
+            "phone": PHONE,
+            "patient_name": "Asha",
+            "service": "General Consultation",
+            "date": FUTURE_DAY_ISO,
+            "start_time": "11:30 AM",
+        },
+        headers=HEADERS,
+    )
+
+    payload = response.json()
+    assert response.status_code == 200
+    assert payload["ok"] is True
+    assert len(api.gws.created_records) == 1
+    assert len(api.gws.created_calendar) == 1
 
 
 def test_voice_booking_survives_template_exception(api):
@@ -697,10 +767,74 @@ def test_voice_reschedule_moves_event_and_resets_reminders(api):
     assert fields["reminder_confirmed_at"] == ""
 
     api.template.assert_awaited_once()
-    assert api.template.await_args.kwargs["body_params"][3] == new_day.strftime(
-        "%a, %d %b %Y"
+    kwargs = api.template.await_args.kwargs
+    assert kwargs["template_name"] == "dero_booking_updated"
+    assert kwargs["language_code"] == "en"
+    assert kwargs["body_params"][1] == "DERO-AB12"
+    assert kwargs["body_params"][3] == new_day.strftime("%a, %d %b %Y")
+    assert kwargs["body_params"][4] == "2:00 PM"
+
+
+def test_voice_reschedule_survives_template_exception(api):
+    api.gws.bookings = [_active_booking()]
+    api.template.side_effect = RuntimeError("meta down")
+    new_day = FUTURE_DAY + timedelta(days=1)
+
+    response = api.client.post(
+        "/internal/voice-reschedule",
+        json={
+            "phone": PHONE,
+            "booking_id": "DERO-AB12",
+            "new_date": new_day.isoformat(),
+            "new_start_time": "2:00 PM",
+        },
+        headers=HEADERS,
     )
-    assert api.template.await_args.kwargs["body_params"][4] == "2:00 PM"
+
+    payload = response.json()
+    assert response.status_code == 200
+    assert payload["ok"] is True
+    assert payload["new_start_time"] == "14:00"
+    assert api.gws.rescheduled_events
+    assert api.gws.updated_rows
+
+
+def test_voice_reschedule_falls_back_to_interactive_buttons_on_132001(api):
+    api.gws.bookings = [_active_booking()]
+    api.template.side_effect = _http_status_error(132001)
+    new_day = FUTURE_DAY + timedelta(days=1)
+
+    response = api.client.post(
+        "/internal/voice-reschedule",
+        json={
+            "phone": PHONE,
+            "booking_id": "DERO-AB12",
+            "new_date": new_day.isoformat(),
+            "new_start_time": "2:00 PM",
+        },
+        headers=HEADERS,
+    )
+
+    payload = response.json()
+    assert response.status_code == 200
+    assert payload["ok"] is True
+    assert payload["new_start_time"] == "14:00"
+    assert api.gws.updated_rows
+
+    api.buttons.assert_awaited_once()
+    kwargs = api.buttons.await_args.kwargs
+    assert kwargs["to_phone"] == PHONE
+    body = kwargs["body_text"]
+    assert body.startswith("✅ *Appointment Updated*")
+    assert "Asha" in body
+    assert "DERO-AB12" in body
+    assert "General Consultation" in body
+    assert new_day.strftime("%a, %d %b %Y") in body
+    assert "2:00 PM" in body
+    assert kwargs["buttons"] == [
+        ("resched_start_DERO-AB12", "Reschedule"),
+        ("cancel_ask_DERO-AB12", "Cancel Booking"),
+    ]
 
 
 def test_voice_reschedule_allows_keeping_the_same_slot(api):

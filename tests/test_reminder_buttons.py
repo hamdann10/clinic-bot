@@ -42,84 +42,87 @@ def _prepare(mock_gs, item):
     mock_gs.mark_reminder_sent = MagicMock()
 
 
-def _expected_body(item):
+def _expected_params(item):
     start_dt = datetime.fromisoformat(item["start_iso"]).astimezone(settings.tz)
-    today_date = datetime.now(settings.tz).date()
-    pretty_date = start_dt.strftime("%a, %d %b")
-    pretty_time = start_dt.strftime("%I:%M %p").lstrip("0")
-    if start_dt.date() == today_date:
-        when_phrase = f"today (*{pretty_date}*)"
-    elif start_dt.date() == today_date + timedelta(days=1):
-        when_phrase = f"tomorrow (*{pretty_date}*)"
-    else:
-        when_phrase = f"on *{pretty_date}*"
-    return (
-        f"Hi {item['patient_name']}, reminder for your *{item['service']}* "
-        f"appointment {when_phrase} at *{pretty_time}*.\n\n"
-        "Please confirm or update your visit below:"
-    )
-
-
-async def test_reminder_is_one_interactive_message_with_three_buttons(
-    mock_gs, mock_wa, monkeypatch
-):
-    monkeypatch.setattr(scheduler.settings, "nudge_enabled", False)
-    item = _item()
-    _prepare(mock_gs, item)
-    sched = _scheduler(mock_gs, mock_wa)
-
-    await sched.run_cycle()
-
-    mock_wa.send_ai_buttons.assert_awaited_once()
-    args = mock_wa.send_ai_buttons.await_args.args
-    assert args[0] == PHONE
-    assert args[1] == _expected_body(item)
-    assert [b["title"] for b in args[2]] == ["Confirm Visit", "Reschedule", "Cancel"]
-    assert all(len(b["title"]) <= 20 for b in args[2])
-    mock_wa.send_interactive_buttons.assert_not_awaited()
-    mock_gs.mark_reminder_sent.assert_called_once_with(item["_row_idx"])
-
-
-async def test_reminder_button_ids(mock_gs, mock_wa, monkeypatch):
-    monkeypatch.setattr(scheduler.settings, "nudge_enabled", False)
-    item = _item()
-    _prepare(mock_gs, item)
-    sched = _scheduler(mock_gs, mock_wa)
-
-    await sched.run_cycle()
-
-    ids = [b["id"] for b in mock_wa.send_ai_buttons.await_args.args[2]]
-    assert ids == [
-        "rem_confirm_BK-ABC123",
-        "resched_start_BK-ABC123",
-        "cancel_BK-ABC123",
+    return [
+        item["patient_name"],
+        item["booking_id"],
+        item["service"],
+        start_dt.strftime("%a, %d %b %Y"),
+        start_dt.strftime("%I:%M %p").lstrip("0"),
     ]
 
 
-async def test_send_failure_falls_back_to_plain_text(mock_gs, mock_wa, monkeypatch):
+async def test_24h_reminder_uses_utility_template(mock_gs, mock_wa, monkeypatch):
     monkeypatch.setattr(scheduler.settings, "nudge_enabled", False)
     item = _item()
     _prepare(mock_gs, item)
-    mock_wa.send_ai_buttons.side_effect = RuntimeError("send failed")
     sched = _scheduler(mock_gs, mock_wa)
 
     await sched.run_cycle()
 
-    mock_wa.send_text.assert_awaited_once_with(PHONE, _expected_body(item))
+    mock_wa.send_template.assert_awaited_once()
+    kwargs = mock_wa.send_template.await_args.kwargs
+    assert kwargs["to_phone"] == PHONE
+    assert kwargs["template_name"] == "dero_appointment_reminder"
+    assert kwargs["language_code"] == "en"
+    assert kwargs["body_params"] == _expected_params(item)
     mock_gs.mark_reminder_sent.assert_called_once_with(item["_row_idx"])
+    mock_wa.send_ai_buttons.assert_not_awaited()
+    mock_wa.send_interactive_buttons.assert_not_awaited()
+    mock_wa.send_text.assert_not_awaited()
 
 
-async def test_long_body_falls_back_to_plain_text(mock_gs, mock_wa, monkeypatch):
+async def test_2h_reminder_uses_utility_template(mock_gs, mock_wa, monkeypatch):
     monkeypatch.setattr(scheduler.settings, "nudge_enabled", False)
-    item = _item(patient_name="N" * 1000, service="S" * 1000)
+    item = _item(
+        booking_id="DERO-AB12",
+        start_iso=(datetime.now(settings.tz) + timedelta(hours=2)).isoformat(),
+    )
+    mock_gs.get_bookings_due_for_24h_reminder.return_value = []
+    mock_gs.get_bookings_due_for_2h_reminder.return_value = [item]
+    mock_gs.sync_followup_dropdowns_from_bookings.return_value = 0
+    mock_gs.get_due_followups.return_value = []
+    mock_gs.mark_2h_reminder_sent = MagicMock()
+    sched = _scheduler(mock_gs, mock_wa)
+
+    stats = await sched.run_cycle()
+
+    assert stats["reminders_2h_sent"] == 1
+    mock_wa.send_template.assert_awaited_once()
+    kwargs = mock_wa.send_template.await_args.kwargs
+    assert kwargs["template_name"] == "dero_appointment_reminder"
+    assert kwargs["language_code"] == "en"
+    assert kwargs["body_params"] == _expected_params(item)
+    mock_gs.mark_2h_reminder_sent.assert_called_once_with(item["_row_idx"])
+    mock_wa.send_interactive_buttons.assert_not_awaited()
+
+
+async def test_template_failure_leaves_the_reminder_unsent(mock_gs, mock_wa, monkeypatch):
+    monkeypatch.setattr(scheduler.settings, "nudge_enabled", False)
+    item = _item()
+    _prepare(mock_gs, item)
+    mock_wa.send_template.side_effect = RuntimeError("meta down")
+    sched = _scheduler(mock_gs, mock_wa)
+
+    await sched.run_cycle()
+
+    mock_wa.send_text.assert_not_awaited()
+    mock_wa.send_ai_buttons.assert_not_awaited()
+    mock_gs.mark_reminder_sent.assert_not_called()
+
+
+async def test_reminder_params_are_single_line(mock_gs, mock_wa, monkeypatch):
+    monkeypatch.setattr(scheduler.settings, "nudge_enabled", False)
+    item = _item(patient_name="Asha\nKumar", service="General\n Consultation")
     _prepare(mock_gs, item)
     sched = _scheduler(mock_gs, mock_wa)
 
     await sched.run_cycle()
 
-    mock_wa.send_ai_buttons.assert_not_awaited()
-    mock_wa.send_text.assert_awaited_once()
-    mock_gs.mark_reminder_sent.assert_called_once_with(item["_row_idx"])
+    params = mock_wa.send_template.await_args.kwargs["body_params"]
+    assert params[:3] == ["Asha Kumar", "BK-ABC123", "General Consultation"]
+    assert all("\n" not in param for param in params)
 
 
 async def test_reminder_dedupe_timing_is_unchanged(mock_gs, mock_wa, monkeypatch):
@@ -132,7 +135,7 @@ async def test_reminder_dedupe_timing_is_unchanged(mock_gs, mock_wa, monkeypatch
     mock_gs.get_bookings_due_for_24h_reminder.return_value = []
     await sched.run_cycle()
 
-    mock_wa.send_ai_buttons.assert_awaited_once()
+    mock_wa.send_template.assert_awaited_once()
     mock_gs.mark_reminder_sent.assert_called_once()
 
 

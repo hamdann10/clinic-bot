@@ -35,6 +35,7 @@ settings = get_settings()
 
 INTERNAL_KEY_HEADER = "X-Internal-Key"
 BOOKING_CONFIRMATION_TEMPLATE = "dero_booking_confirmation"
+BOOKING_UPDATED_TEMPLATE = "dero_booking_updated"
 
 # A voice booking arrives while WhatsApp bookings may still be writing. The
 # lock serialises check-slot-then-write inside this single process (the only
@@ -298,8 +299,28 @@ def _record_voice_event(
         logger.warning("internal_voice_metrics_failed", exc_info=True)
 
 
-async def _send_booking_confirmation(
+def _booking_fallback_body(
     *,
+    header: str,
+    patient_name: str,
+    booking_id: str,
+    service: str,
+    target: date,
+    display_time: str,
+) -> str:
+    """Free-form confirmation copy used while a Utility template is unapproved."""
+    return (
+        f"✅ *{header}*\n\n"
+        f"Hi {patient_name}, your *{service}* appointment is set for "
+        f"*{_template_date(target)} at {display_time}*.\n\n"
+        f"🧾 Ref: {booking_id}\n\n"
+        "Need to change it? Use the buttons below."
+    )
+
+
+async def _send_booking_fallback_buttons(
+    *,
+    header: str,
     phone: str,
     patient_name: str,
     booking_id: str,
@@ -307,11 +328,59 @@ async def _send_booking_confirmation(
     target: date,
     display_time: str,
 ) -> None:
-    """Utility template; `131026` is swallowed by `whatsapp_client.send_template`."""
+    """Sends the in-window free-form confirmation with reschedule/cancel buttons.
+
+    The button ids reuse the existing router actions, so no new booking flow is
+    introduced: `resched_start_<id>` opens the reschedule day picker and
+    `cancel_ask_<id>` opens the two-step safe-cancel prompt.
+    """
+    try:
+        await whatsapp_client.send_buttons(
+            to_phone=phone,
+            body_text=_booking_fallback_body(
+                header=header,
+                patient_name=patient_name,
+                booking_id=booking_id,
+                service=service,
+                target=target,
+                display_time=display_time,
+            ),
+            buttons=[
+                (f"resched_start_{booking_id}", "Reschedule"),
+                (f"cancel_ask_{booking_id}", "Cancel Booking"),
+            ],
+        )
+    except Exception:
+        logger.warning(
+            "internal_booking_fallback_failed booking_id=%s",
+            booking_id,
+            exc_info=True,
+        )
+
+
+async def _send_booking_template(
+    *,
+    template_name: str,
+    fallback_header: str,
+    phone: str,
+    patient_name: str,
+    booking_id: str,
+    service: str,
+    target: date,
+    display_time: str,
+) -> None:
+    """Utility template send that never fails the already-committed write.
+
+    `131026` (recipient not on WhatsApp) is swallowed by
+    `whatsapp_client.send_template`. Meta `132001` (template not yet approved)
+    falls back to a free-form interactive message inside the caller's 24h
+    service window; every other Meta/transport error is logged so Calendar and
+    Sheets stay the source of truth.
+    """
     try:
         await whatsapp_client.send_template(
             to_phone=phone,
-            template_name=BOOKING_CONFIRMATION_TEMPLATE,
+            template_name=template_name,
             body_params=[
                 patient_name,
                 booking_id,
@@ -321,9 +390,31 @@ async def _send_booking_confirmation(
             ],
             language_code="en",
         )
-    except Exception:
+    except Exception as exc:
+        if (
+            whatsapp_client.meta_error_code(exc)
+            == whatsapp_client.TEMPLATE_NOT_APPROVED_ERROR_CODE
+        ):
+            logger.warning(
+                "internal_template_not_approved_falling_back template=%s booking_id=%s",
+                template_name,
+                booking_id,
+            )
+            await _send_booking_fallback_buttons(
+                header=fallback_header,
+                phone=phone,
+                patient_name=patient_name,
+                booking_id=booking_id,
+                service=service,
+                target=target,
+                display_time=display_time,
+            )
+            return
         logger.warning(
-            "internal_booking_template_failed booking_id=%s", booking_id, exc_info=True
+            "internal_booking_template_failed template=%s booking_id=%s",
+            template_name,
+            booking_id,
+            exc_info=True,
         )
 
 
@@ -508,7 +599,9 @@ async def create_voice_booking(
     if not result.get("ok"):
         return result
 
-    await _send_booking_confirmation(
+    await _send_booking_template(
+        template_name=BOOKING_CONFIRMATION_TEMPLATE,
+        fallback_header="Booking Confirmed",
         phone=phone,
         patient_name=result["patient_name"],
         booking_id=result["booking_id"],
@@ -677,7 +770,9 @@ async def reschedule_voice_booking(
     if not result.get("ok"):
         return result
 
-    await _send_booking_confirmation(
+    await _send_booking_template(
+        template_name=BOOKING_UPDATED_TEMPLATE,
+        fallback_header="Appointment Updated",
         phone=phone,
         patient_name=result["patient_name"],
         booking_id=booking_id,

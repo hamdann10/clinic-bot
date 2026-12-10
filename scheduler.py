@@ -3,7 +3,7 @@ import logging
 import re
 import threading
 from dataclasses import dataclass
-from datetime import datetime , timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -23,6 +23,24 @@ ROI_STATE_FILE = Path(__file__).parent / ".last_roi_digest_date"
 NUDGE_MAX_PER_CYCLE = 20
 NUDGE_SEND_GAP_S = 0.3
 _NUDGE_GUARD = threading.Lock()
+
+REMINDER_TEMPLATE = "dero_appointment_reminder"
+WEEKLY_REPORT_TEMPLATE = "dero_weekly_clinic_report"
+TEMPLATE_LANGUAGE_CODE = "en"
+
+
+def _single_line(value: Any) -> str:
+    """Collapses whitespace so a Meta template parameter never spans lines."""
+    text = "" if value is None else str(value)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _template_date(start_dt: datetime) -> str:
+    return start_dt.strftime("%a, %d %b %Y")
+
+
+def _display_time(start_dt: datetime) -> str:
+    return start_dt.strftime("%I:%M %p").lstrip("0")
 
 
 @dataclass
@@ -156,7 +174,7 @@ class ClinicReminderScheduler:
         self._running = False
 
     async def send_weekly_roi_digest(self) -> dict[str, Any]:
-        """Generates and sends the Weekly ROI Digest to DOCTOR_PHONE."""
+        """Sends the Weekly Clinic Report utility template to DOCTOR_PHONE."""
         if not settings.DOCTOR_PHONE:
             logger.warning("DOCTOR_PHONE not configured; skipping ROI digest.")
             return {"status": "skipped", "reason": "DOCTOR_PHONE_missing"}
@@ -180,19 +198,26 @@ class ClinicReminderScheduler:
         booked_str = (
             f"{booked} ({after_hours} after-hours)" if after_hours > 0 else f"{booked}"
         )
+        clinic_label = _single_line(settings.CLINIC_NAME) or "our clinic"
 
-        digest_text = (
-            f"📊 *Weekly Clinic Report*\n"
-            f"_{settings.CLINIC_NAME} • Week ending {week_label}_\n\n"
-            f"📅 *Appointments Booked:* {booked_str}\n"
-            f"📞 *Voice AI Calls Attended:* {voice_ai_calls}\n"
-            f"⚡ *Cancelled Slots Refilled:* {slots_refilled}\n"
-            f"🩺 *Follow-Ups Sent:* {followups_sent_metric}\n"
-            f"⭐ *Google Review Links Sent:* {review_links_sent}\n\n"
-            "_24/7 AI Front Desk_"
+        # Seven single-line parameters, in the exact order of the approved
+        # dero_weekly_clinic_report template body.
+        body_params = [
+            clinic_label,
+            _single_line(week_label),
+            _single_line(booked_str),
+            _single_line(voice_ai_calls),
+            _single_line(slots_refilled),
+            _single_line(followups_sent_metric),
+            _single_line(review_links_sent),
+        ]
+
+        await self.wa.send_template(
+            to_phone=settings.DOCTOR_PHONE.strip(),
+            template_name=WEEKLY_REPORT_TEMPLATE,
+            body_params=body_params,
+            language_code=TEMPLATE_LANGUAGE_CODE,
         )
-
-        await self.wa.send_text(settings.DOCTOR_PHONE.strip(), digest_text)
         ROI_STATE_FILE.write_text(now_ist.date().isoformat(), encoding="utf-8")
         logger.info("Weekly ROI Digest sent to %s", settings.DOCTOR_PHONE)
         return {"status": "sent", **gws_stats, **call_stats}
@@ -218,45 +243,20 @@ class ClinicReminderScheduler:
         for item in due_reminders:
             try:
                 start_dt = datetime.fromisoformat(item["start_iso"]).astimezone(settings.tz)
-                today_date = datetime.now(settings.tz).date()
-                pretty_date = start_dt.strftime("%a, %d %b")
-                pretty_time = start_dt.strftime("%I:%M %p").lstrip("0")
                 bid = item["booking_id"]
 
-                if start_dt.date() == today_date:
-                    when_phrase = f"today (*{pretty_date}*)"
-                elif start_dt.date() == today_date + timedelta(days=1):
-                    when_phrase = f"tomorrow (*{pretty_date}*)"
-                else:
-                    when_phrase = f"on *{pretty_date}*"
-
-                if settings.USE_WHATSAPP_TEMPLATES:
-                    await self.wa.send_template(
-                        to_phone=item["user_phone"],
-                        template_name=settings.TEMPLATE_REMINDER_24H,
-                        body_params=[item["patient_name"], item["service"], pretty_date, pretty_time],
-                        button_payloads=[f"rem_confirm_{bid}", f"resched_start_{bid}", f"cancel_ask_{bid}"],
-                    )
-                else:
-                    reminder_body = (
-                        f"Hi {item['patient_name']}, reminder for your *{item['service']}* "
-                        f"appointment {when_phrase} at *{pretty_time}*.\n\n"
-                        "Please confirm or update your visit below:"
-                    )
-                    try:
-                        if len(reminder_body) > 1024:
-                            raise ValueError("reminder_body_too_long")
-                        await self.wa.send_ai_buttons(
-                            item["user_phone"],
-                            reminder_body,
-                            build_reminder_buttons(bid),
-                        )
-                    except Exception:
-                        logger.warning(
-                            "24h reminder interactive send failed; using plain text",
-                            exc_info=True,
-                        )
-                        await self.wa.send_text(item["user_phone"], reminder_body)
+                await self.wa.send_template(
+                    to_phone=item["user_phone"],
+                    template_name=REMINDER_TEMPLATE,
+                    body_params=[
+                        _single_line(item["patient_name"]),
+                        _single_line(bid),
+                        _single_line(item["service"]),
+                        _template_date(start_dt),
+                        _display_time(start_dt),
+                    ],
+                    language_code=TEMPLATE_LANGUAGE_CODE,
+                )
 
                 await asyncio.to_thread(self.gws.mark_reminder_sent, item["_row_idx"])
                 reminders_sent += 1
@@ -268,21 +268,19 @@ class ClinicReminderScheduler:
         for item in due_2h:
             try:
                 start_dt = datetime.fromisoformat(item["start_iso"]).astimezone(settings.tz)
-                pretty_time = start_dt.strftime("%I:%M %p").lstrip("0")
                 bid = item["booking_id"]
 
-                await self.wa.send_interactive_buttons(
+                await self.wa.send_template(
                     to_phone=item["user_phone"],
-                    header_text="🕒 Visit in 2 Hours",
-                    body_text=(
-                        f"Hi {item['patient_name']}, your *{item['service']}* visit is coming up today at *{pretty_time}*.\n\n"
-                        f"📍 *Clinic Location:* {settings.CLINIC_MAPS_URL}\n\n"
-                        "Please try to arrive 10 minutes early. Running late or need to change?"
-                    ),
-                    buttons=[
-                        (f"resched_start_{bid}", "Reschedule"),
-                        (f"cancel_ask_{bid}", "Cancel Visit"),
+                    template_name=REMINDER_TEMPLATE,
+                    body_params=[
+                        _single_line(item["patient_name"]),
+                        _single_line(bid),
+                        _single_line(item["service"]),
+                        _template_date(start_dt),
+                        _display_time(start_dt),
                     ],
+                    language_code=TEMPLATE_LANGUAGE_CODE,
                 )
 
                 await asyncio.to_thread(self.gws.mark_2h_reminder_sent, item["_row_idx"])

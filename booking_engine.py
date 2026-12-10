@@ -37,6 +37,28 @@ BUTTON_ID_PATTERN = re.compile(
     r"(?:\(([a-z0-9_-]+)\)|^(express_book|ai_services|ai_human|nudge_book|nudge_callback|nudge_later|exp_other|exp_treatment|rem_confirm_[a-z0-9-]+|svc_[a-z0-9_-]+|date_[a-z0-9_-]+|slot_[a-z0-9_-]+|cancel_[a-z0-9_-]+)$)",
     re.IGNORECASE,
 )
+
+# Meta Template quick-reply taps may arrive with only the visible label (no
+# payload id), so the reminder template's labels are routable on their own.
+TEMPLATE_BUTTON_ACTIONS = {
+    "confirm visit": "confirm",
+    "reschedule": "reschedule",
+    "cancel booking": "cancel",
+}
+_TRAILING_REPLY_ID_PATTERN = re.compile(r"\s*\([^()]*\)\s*$")
+
+
+def _template_button_action(text: str) -> str:
+    """Maps a template quick-reply label to a deterministic action id.
+
+    A trailing `(payload)` added by webhook extraction is ignored because the
+    payload is optional on template quick replies.
+    """
+    label = _TRAILING_REPLY_ID_PATTERN.sub("", str(text or ""))
+    label = re.sub(r"\s+", " ", label).strip().lower()
+    return TEMPLATE_BUTTON_ACTIONS.get(label, "")
+
+
 TIME_PATTERN = re.compile(r"\b(\d{1,2})(?::|\.)?(\d{2})?\s*(am|pm)?\b", re.IGNORECASE)
 
 EMERGENCY_KEYWORDS = (
@@ -519,6 +541,17 @@ class ClinicBookingEngine:
                     custom_intro="Let's schedule your follow-up visit. Which day works best for you?",
                 )
                 return
+
+        # 3B. Meta Template Quick-Reply Labels (payload is optional)
+        template_action = _template_button_action(raw)
+        if template_action:
+            await self._handle_template_button(
+                user_phone,
+                effective_name,
+                template_action,
+                background_tasks=background_tasks,
+            )
+            return
 
         # 4. Natural Text Fallbacks
         if lower in ("today", "innu"):
@@ -1304,6 +1337,46 @@ class ClinicBookingEngine:
         # If rescheduling freed an old chair (>= 60 mins away), alert the Top-3 Priority Waitlist
         if old_booking:
             await self._broadcast_waitlist_for_freed_booking(old_booking, exclude_phone=user_phone)
+
+    async def _handle_template_button(
+        self,
+        user_phone: str,
+        patient_name: str,
+        action: str,
+        background_tasks: Optional[BackgroundTasks] = None,
+    ) -> None:
+        """Routes a template quick-reply tap from its visible label.
+
+        The reminder template's payload can be absent, so the caller's single
+        upcoming ``CONFIRMED`` booking (``BK-XXXXXX`` or ``DERO-XXXX``) is the
+        source of truth for confirm, reschedule and cancel.
+        """
+        booking_id = ""
+        try:
+            booking = self.gws.get_active_booking_for_user(user_phone=user_phone)
+        except Exception:
+            booking = None
+            logger.warning("template_button_booking_lookup_failed", exc_info=True)
+        if isinstance(booking, dict):
+            booking_id = str(booking.get("booking_id", "") or "").strip()
+
+        if action == "confirm":
+            if not booking_id:
+                await self.wa.send_text(user_phone, VISIT_CONFIRM_INACTIVE_TEXT)
+                return
+            await self._handle_confirm_visit(
+                user_phone, booking_id, background_tasks=background_tasks
+            )
+            return
+
+        if action == "reschedule":
+            await self._handle_start_reschedule(user_phone, patient_name, booking_id)
+            return
+
+        if action == "cancel":
+            await self._handle_ask_cancel_confirmation(
+                user_phone, patient_name, booking_id
+            )
 
     async def _handle_confirm_visit(
         self,

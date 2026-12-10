@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import sys
-from typing import Any
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import gspread
@@ -292,6 +292,21 @@ def button_msg(button_id: str, mid: str = "wamid.2") -> dict[str, Any]:
             "type": "button_reply",
             "button_reply": {"id": button_id, "title": f"Button {button_id}"},
         },
+    }
+
+
+def template_button_msg(
+    text: str, payload: Optional[str] = None, mid: str = "wamid.4"
+) -> dict[str, Any]:
+    """A tap on a Quick Reply button inside an outbound Meta Template."""
+    button: dict[str, Any] = {"text": text}
+    if payload is not None:
+        button["payload"] = payload
+    return {
+        "id": mid,
+        "timestamp": "1700000000",
+        "type": "button",
+        "button": button,
     }
 
 

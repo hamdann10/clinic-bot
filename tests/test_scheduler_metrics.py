@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -63,7 +64,7 @@ def test_normalize_metrics_does_not_mutate_input_and_never_returns_legacy_key():
 
 
 async def test_weekly_roi_digest_reads_normalized_confirmed_bookings(
-    roi_engine, mock_gs, mock_wa, monkeypatch
+    roi_engine, mock_gs, mock_wa, monkeypatch, tmp_path
 ):
     mock_gs.get_weekly_roi_metrics.return_value = {
         "confirmed_bookings": 7,
@@ -74,17 +75,43 @@ async def test_weekly_roi_digest_reads_normalized_confirmed_bookings(
         "total_booked_value_inr": 0,
     }
     monkeypatch.setattr(scheduler.settings, "DOCTOR_PHONE", "919876543210")
+    monkeypatch.setattr(scheduler, "ROI_STATE_FILE", tmp_path / ".last_roi_digest_date")
 
     digest = await roi_engine.send_weekly_roi_digest()
 
     assert digest["confirmed_bookings"] == 7
-    roi_engine.wa.send_text.assert_awaited_once()
-    sent_text = roi_engine.wa.send_text.await_args.args[1]
-    assert "7" in sent_text
+    mock_wa.send_template.assert_awaited_once()
+    kwargs = mock_wa.send_template.await_args.kwargs
+    assert kwargs["to_phone"] == "919876543210"
+    assert kwargs["template_name"] == "dero_weekly_clinic_report"
+    assert kwargs["language_code"] == "en"
+    assert kwargs["body_params"][2] == "7"
+
+
+async def test_weekly_roi_digest_sends_seven_single_line_params(
+    roi_engine, mock_gs, mock_wa, monkeypatch, tmp_path
+):
+    mock_gs.get_weekly_roi_metrics.return_value = {
+        "confirmed_bookings": 3,
+        "waitlist_recovered_count": 1,
+        "followups_sent": 2,
+        "reviews_sent": 4,
+    }
+    roi_engine.sessions.get_weekly_missed_call_stats.return_value = {}
+    monkeypatch.setattr(scheduler.settings, "DOCTOR_PHONE", "919876543210")
+    monkeypatch.setattr(scheduler, "ROI_STATE_FILE", tmp_path / ".last_roi_digest_date")
+
+    await roi_engine.send_weekly_roi_digest()
+
+    params = mock_wa.send_template.await_args.kwargs["body_params"]
+    assert len(params) == 7
+    assert all(isinstance(param, str) for param in params)
+    assert all("\n" not in param for param in params)
+    assert params[2:7] == ["3", "0", "1", "2", "4"]
 
 
 async def test_weekly_roi_digest_omits_money_recovered_line(
-    roi_engine, mock_gs, mock_wa, monkeypatch
+    roi_engine, mock_gs, mock_wa, monkeypatch, tmp_path
 ):
     mock_gs.get_weekly_roi_metrics.return_value = {
         "confirmed_bookings": 3,
@@ -95,14 +122,15 @@ async def test_weekly_roi_digest_omits_money_recovered_line(
         "total_booked_value_inr": 9000,
     }
     monkeypatch.setattr(scheduler.settings, "DOCTOR_PHONE", "919876543210")
+    monkeypatch.setattr(scheduler, "ROI_STATE_FILE", tmp_path / ".last_roi_digest_date")
 
     await roi_engine.send_weekly_roi_digest()
 
-    sent_text = roi_engine.wa.send_text.await_args.args[1]
-    assert "Est. Waitlist Revenue Saved" not in sent_text
-    assert "recovered_value_inr" not in sent_text
-    assert "Total Pipeline Booked" not in sent_text
-    assert "₹" not in sent_text
+    sent_payload = " ".join(mock_wa.send_template.await_args.kwargs["body_params"])
+    assert "Est. Waitlist Revenue Saved" not in sent_payload
+    assert "recovered_value_inr" not in sent_payload
+    assert "Total Pipeline Booked" not in sent_payload
+    assert "₹" not in sent_payload
 
 
 @pytest.mark.parametrize(
@@ -134,11 +162,10 @@ async def test_weekly_roi_digest_handles_missing_gws_stats_keys(
     digest = await roi_engine.send_weekly_roi_digest()
 
     assert digest["status"] == "sent"
-    sent_text = roi_engine.wa.send_text.await_args.args[1]
-    assert "Weekly Clinic Report" in sent_text
-    assert "Cancelled Slots Refilled" in sent_text
-    assert "Voice AI Calls Attended" in sent_text
-    assert "Total Pipeline Booked" not in sent_text
+    params = mock_wa.send_template.await_args.kwargs["body_params"]
+    assert len(params) == 7
+    assert params[2] == str(gws_stats.get("confirmed_bookings", 0))
+    assert all("\n" not in param for param in params)
 
 
 async def test_weekly_roi_digest_includes_after_hours_and_clinic_name(
@@ -158,14 +185,11 @@ async def test_weekly_roi_digest_includes_after_hours_and_clinic_name(
 
     await roi_engine.send_weekly_roi_digest()
 
-    sent_text = roi_engine.wa.send_text.await_args.args[1]
-    assert "Dero Skin Clinic • Week ending" in sent_text
-    assert "📅 *Appointments Booked:* 5 (2 after-hours)" in sent_text
-    assert "📞 *Voice AI Calls Attended:* 0" in sent_text
-    assert "⚡ *Cancelled Slots Refilled:* 1" in sent_text
-    assert "🩺 *Follow-Ups Sent:* 3" in sent_text
-    assert "⭐ *Google Review Links Sent:* 4" in sent_text
-    assert sent_text.rstrip().endswith("_24/7 AI Front Desk_")
+    params = mock_wa.send_template.await_args.kwargs["body_params"]
+    assert params[0] == "Dero Skin Clinic"
+    now_ist = datetime.now(scheduler.settings.tz)
+    assert params[1] == now_ist.strftime("%d %b %Y")
+    assert params[2:] == ["5 (2 after-hours)", "0", "1", "3", "4"]
 
 
 async def test_weekly_roi_digest_omits_after_hours_suffix_when_zero(
@@ -181,9 +205,9 @@ async def test_weekly_roi_digest_omits_after_hours_suffix_when_zero(
 
     await roi_engine.send_weekly_roi_digest()
 
-    sent_text = roi_engine.wa.send_text.await_args.args[1]
-    assert "📅 *Appointments Booked:* 5\n" in sent_text
-    assert "after-hours" not in sent_text
+    params = mock_wa.send_template.await_args.kwargs["body_params"]
+    assert params[2] == "5"
+    assert "after-hours" not in " ".join(params)
 
 
 async def test_weekly_roi_digest_survives_non_numeric_metric_values(
@@ -206,9 +230,9 @@ async def test_weekly_roi_digest_survives_non_numeric_metric_values(
 
     await roi_engine.send_weekly_roi_digest()
 
-    sent_text = roi_engine.wa.send_text.await_args.args[1]
-    assert "📅 *Appointments Booked:* 0\n" in sent_text
-    assert "⚡ *Cancelled Slots Refilled:* 2" in sent_text
+    params = mock_wa.send_template.await_args.kwargs["body_params"]
+    assert params[2] == "0"
+    assert params[4] == "2"
 
 
 def test_get_weekly_roi_metrics_returns_numeric_defaults_when_sheets_fail():

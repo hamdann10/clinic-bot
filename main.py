@@ -129,6 +129,18 @@ async def verify_whatsapp_webhook(
     raise HTTPException(status_code=403, detail="Invalid verify token")
 
 
+def _reply_text(title: str, reply_id: str = "") -> str:
+    """Normalises any WhatsApp reply to the router's `Title (id)` shape.
+
+    Interactive replies carry ``title``/``id`` while template quick-reply taps
+    carry ``text``/``payload`` (and may omit the payload entirely). Both must
+    reach the deterministic router identically so a single parser can route them.
+    """
+    title = str(title or "").strip()
+    reply_id = str(reply_id or "").strip()
+    return f"{title} ({reply_id})" if reply_id else title
+
+
 def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extracts actionable user text, interactive button, template quick-reply, and media messages."""
     extracted: list[dict[str, Any]] = []
@@ -162,10 +174,10 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     interactive = msg.get("interactive", {})
                     if interactive.get("type") == "button_reply":
                         btn = interactive.get("button_reply", {})
-                        text_body = f"{btn.get('title', '')} ({btn.get('id', '')})".strip()
+                        text_body = _reply_text(btn.get("title", ""), btn.get("id", ""))
                     elif interactive.get("type") == "list_reply":
                         lst = interactive.get("list_reply", {})
-                        text_body = f"{lst.get('title', '')} ({lst.get('id', '')})".strip()
+                        text_body = _reply_text(lst.get("title", ""), lst.get("id", ""))
                     elif interactive.get("type") == "nfm_reply":
                         # WhatsApp Flow completion: response_json carries the
                         # selected service/date/time as a JSON string.
@@ -180,11 +192,11 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
                                 parsed = {}
                             flow_response = parsed if isinstance(parsed, dict) else {}
                 elif msg_type == "button":
-                    # Handles quick-reply button taps on outbound Meta Template messages
-                    btn = msg.get("button", {})
-                    payload_id = btn.get("payload", "")
-                    btn_text = btn.get("text", "")
-                    text_body = f"{btn_text} ({payload_id})".strip() if payload_id else btn_text.strip()
+                    # Quick-reply taps on outbound Meta Template messages arrive
+                    # as {"text": "Confirm Visit", "payload": "..."} with the
+                    # payload sometimes omitted, so keep the label routable.
+                    btn = msg.get("button", {}) or {}
+                    text_body = _reply_text(btn.get("text", ""), btn.get("payload", ""))
                 elif msg_type in ("audio", "image", "video", "document"):
                     media_type = msg_type
                     media_payload = msg.get(msg_type, {}) or {}
