@@ -3,13 +3,14 @@ import logging
 import re
 import threading
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
 import nudge
 import session_store
 import ux_copy
+import whatsapp_client
 from config import get_settings
 from google_services import GoogleWorkspaceClient
 from session_store import LocalSessionStore
@@ -84,6 +85,74 @@ def build_reminder_buttons(booking_id: str) -> list[dict[str, str]]:
     ]
     ux_copy.assert_reply_buttons(buttons)
     return buttons
+
+
+def build_reminder_fallback_buttons(booking_id: str) -> list[tuple[str, str]]:
+    """Free-form reminder buttons whose ids booking_engine.py already routes.
+
+    ``BUTTON_ID_PATTERN`` recognises ``rem_confirm_*`` and ``cancel_*``, and the
+    router dispatches ``resched_start_*`` from interactive replies. The titles
+    are also template quick-reply labels handled by ``_template_button_action``.
+    """
+    buttons = [
+        (f"rem_confirm_{booking_id}", "Confirm Visit"),
+        (f"resched_start_{booking_id}", "Reschedule"),
+        (f"cancel_ask_{booking_id}", "Cancel Booking"),
+    ]
+    ux_copy.assert_reply_buttons(
+        [{"id": button_id, "title": title} for button_id, title in buttons]
+    )
+    return buttons
+
+
+def _reminder_fallback_body(
+    item: dict[str, Any], start_dt: datetime, *, two_hour: bool = False
+) -> str:
+    """Plain-text reminder used while the Utility template awaits approval."""
+    name = _single_line(item.get("patient_name", ""))
+    service = _single_line(item.get("service", ""))
+    pretty_time = _display_time(start_dt)
+
+    if two_hour:
+        opening = f"Hi {name}, your *{service}* visit is coming up today at *{pretty_time}*."
+    else:
+        pretty_date = _template_date(start_dt)
+        today_date = datetime.now(settings.tz).date()
+        if start_dt.date() == today_date:
+            when_phrase = f"today (*{pretty_date}*)"
+        elif start_dt.date() == today_date + timedelta(days=1):
+            when_phrase = f"tomorrow (*{pretty_date}*)"
+        else:
+            when_phrase = f"on *{pretty_date}*"
+        opening = (
+            f"Hi {name}, reminder for your *{service}* appointment "
+            f"{when_phrase} at *{pretty_time}*."
+        )
+
+    return f"{opening}\n\nPlease confirm or update your visit below:"
+
+
+def _weekly_report_text(
+    *,
+    clinic_label: str,
+    week_label: str,
+    booked_str: str,
+    voice_ai_calls: int,
+    slots_refilled: int,
+    followups_sent: int,
+    review_links_sent: int,
+) -> str:
+    """Plain-text Weekly Clinic Report used while the template awaits approval."""
+    return (
+        f"📊 *Weekly Clinic Report*\n"
+        f"_{clinic_label} • Week ending {week_label}_\n\n"
+        f"📅 *Appointments Booked:* {booked_str}\n"
+        f"📞 *Voice AI Calls Attended:* {voice_ai_calls}\n"
+        f"⚡ *Cancelled Slots Refilled:* {slots_refilled}\n"
+        f"🩺 *Follow-Ups Sent:* {followups_sent}\n"
+        f"⭐ *Google Review Links Sent:* {review_links_sent}\n\n"
+        "_24/7 AI Front Desk_"
+    )
 
 
 async def run_nudge_pass(now: Optional[datetime] = None) -> NudgeStats:
@@ -212,15 +281,101 @@ class ClinicReminderScheduler:
             _single_line(review_links_sent),
         ]
 
-        await self.wa.send_template(
-            to_phone=settings.DOCTOR_PHONE.strip(),
-            template_name=WEEKLY_REPORT_TEMPLATE,
+        await self._send_weekly_report_template_or_text(
             body_params=body_params,
-            language_code=TEMPLATE_LANGUAGE_CODE,
+            clinic_label=clinic_label,
+            week_label=_single_line(week_label),
+            booked_str=booked_str,
+            voice_ai_calls=voice_ai_calls,
+            slots_refilled=slots_refilled,
+            followups_sent=followups_sent_metric,
+            review_links_sent=review_links_sent,
         )
         ROI_STATE_FILE.write_text(now_ist.date().isoformat(), encoding="utf-8")
         logger.info("Weekly ROI Digest sent to %s", settings.DOCTOR_PHONE)
         return {"status": "sent", **gws_stats, **call_stats}
+
+    async def _send_weekly_report_template_or_text(
+        self,
+        *,
+        body_params: list[str],
+        clinic_label: str,
+        week_label: str,
+        booked_str: str,
+        voice_ai_calls: int,
+        slots_refilled: int,
+        followups_sent: int,
+        review_links_sent: int,
+    ) -> None:
+        """Sends the Utility template, or plain text if Meta rejects it as 132001."""
+        try:
+            await self.wa.send_template(
+                to_phone=settings.DOCTOR_PHONE.strip(),
+                template_name=WEEKLY_REPORT_TEMPLATE,
+                body_params=body_params,
+                language_code=TEMPLATE_LANGUAGE_CODE,
+            )
+            return
+        except Exception as exc:
+            if (
+                whatsapp_client.meta_error_code(exc)
+                != whatsapp_client.TEMPLATE_NOT_APPROVED_ERROR_CODE
+            ):
+                raise
+
+        logger.warning(
+            "weekly_report_template_not_approved_using_text template=%s",
+            WEEKLY_REPORT_TEMPLATE,
+        )
+        await self.wa.send_text(
+            settings.DOCTOR_PHONE.strip(),
+            _weekly_report_text(
+                clinic_label=clinic_label,
+                week_label=week_label,
+                booked_str=booked_str,
+                voice_ai_calls=voice_ai_calls,
+                slots_refilled=slots_refilled,
+                followups_sent=followups_sent,
+                review_links_sent=review_links_sent,
+            ),
+        )
+
+    async def _send_reminder_template_or_buttons(
+        self,
+        item: dict[str, Any],
+        body_params: list[str],
+        start_dt: datetime,
+        *,
+        two_hour: bool = False,
+    ) -> None:
+        """Sends the reminder Utility template, or free-form buttons on Meta 132001."""
+        try:
+            await self.wa.send_template(
+                to_phone=item["user_phone"],
+                template_name=REMINDER_TEMPLATE,
+                body_params=body_params,
+                language_code=TEMPLATE_LANGUAGE_CODE,
+            )
+            return
+        except Exception as exc:
+            if (
+                whatsapp_client.meta_error_code(exc)
+                != whatsapp_client.TEMPLATE_NOT_APPROVED_ERROR_CODE
+            ):
+                raise
+
+        booking_id = str(item.get("booking_id", ""))
+        # Single clean warning: template approval is an expected operational state.
+        logger.warning(
+            "reminder_template_not_approved_using_buttons template=%s booking_id=%s",
+            REMINDER_TEMPLATE,
+            booking_id,
+        )
+        await whatsapp_client.send_buttons(
+            to_phone=item["user_phone"],
+            body_text=_reminder_fallback_body(item, start_dt, two_hour=two_hour),
+            buttons=build_reminder_fallback_buttons(booking_id),
+        )
 
     def _should_run_sunday_digest(self) -> bool:
         """Returns True on Sundays between 20:00 and 20:59 IST if not already sent today."""
@@ -245,17 +400,16 @@ class ClinicReminderScheduler:
                 start_dt = datetime.fromisoformat(item["start_iso"]).astimezone(settings.tz)
                 bid = item["booking_id"]
 
-                await self.wa.send_template(
-                    to_phone=item["user_phone"],
-                    template_name=REMINDER_TEMPLATE,
-                    body_params=[
+                await self._send_reminder_template_or_buttons(
+                    item,
+                    [
                         _single_line(item["patient_name"]),
                         _single_line(bid),
                         _single_line(item["service"]),
                         _template_date(start_dt),
                         _display_time(start_dt),
                     ],
-                    language_code=TEMPLATE_LANGUAGE_CODE,
+                    start_dt,
                 )
 
                 await asyncio.to_thread(self.gws.mark_reminder_sent, item["_row_idx"])
@@ -270,17 +424,17 @@ class ClinicReminderScheduler:
                 start_dt = datetime.fromisoformat(item["start_iso"]).astimezone(settings.tz)
                 bid = item["booking_id"]
 
-                await self.wa.send_template(
-                    to_phone=item["user_phone"],
-                    template_name=REMINDER_TEMPLATE,
-                    body_params=[
+                await self._send_reminder_template_or_buttons(
+                    item,
+                    [
                         _single_line(item["patient_name"]),
                         _single_line(bid),
                         _single_line(item["service"]),
                         _template_date(start_dt),
                         _display_time(start_dt),
                     ],
-                    language_code=TEMPLATE_LANGUAGE_CODE,
+                    start_dt,
+                    two_hour=True,
                 )
 
                 await asyncio.to_thread(self.gws.mark_2h_reminder_sent, item["_row_idx"])
